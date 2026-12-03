@@ -22,15 +22,16 @@ func TestCountsOriginalResponsesAcrossActiveAndArchivedLogs(t *testing.T) {
 	}
 	before := "2026-11-04T15:59:59Z"
 	today := "2026-11-04T16:00:01Z"
+	olderID := "resp_" + strings.Repeat("01", 25)
 	writeLog(t, filepath.Join(archive, "parent.jsonl"), metadata("parent")+
-		response(before, "parent", "older", 100)+response(today, "parent", "shared", 25))
+		response(before, "parent", olderID, 100)+response(today, "parent", "shared", 25))
 	oldModifiedTime := testTime(t, before)
 	if err := os.Chtimes(filepath.Join(archive, "parent.jsonl"), oldModifiedTime, oldModifiedTime); err != nil {
 		t.Fatal(err)
 	}
 	writeLog(t, filepath.Join(active, "parent-copy.jsonl"), metadata("parent")+
-		response(today, "parent", "older", 100)+response(today, "parent", "shared", 25))
-	writeLog(t, filepath.Join(active, "child.jsonl"), metadata("child")+
+		response(today, "parent", olderID, 100)+response(today, "parent", "shared", 25))
+	writeLog(t, filepath.Join(active, "child.jsonl"), response(before, "parent", "new", 500)+metadata("child")+
 		cumulative(today, 1_000_000)+response(today, "parent", "inherited", 500)+
 		response(today, "child", "new", 17))
 
@@ -39,6 +40,7 @@ func TestCountsOriginalResponsesAcrossActiveAndArchivedLogs(t *testing.T) {
 	if snapshot.TotalTokens != "42" || snapshot.EventCount != 2 || snapshot.Date != "2026-11-05" {
 		t.Fatalf("expected two distinct responses totaling 42, got %+v", snapshot)
 	}
+	assertUsage(t, index.Scan(testTime(t, before), false), "100", 1, usage.OK)
 }
 
 func TestCountsBeijingDay(t *testing.T) {
@@ -147,6 +149,20 @@ func TestLegacyUsesOnlyConfirmedIncrements(t *testing.T) {
 		t.Fatalf("expected a visible gap, got %+v", snapshot)
 	}
 	assertAPICost(t, snapshot, "", true)
+}
+
+func TestPendingStructuredRecordLeavesLegacyCheckpoint(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "session.jsonl")
+	now := testTime(t, "2026-11-05T00:30:00+08:00")
+	pending := strings.TrimSuffix(response("2026-11-05T00:02:00+08:00", "thread", "r1", 10), "\n")
+	writeLog(t, path, cumulative("2026-11-04T23:59:00+08:00", 100)+
+		cumulative("2026-11-05T00:01:00+08:00", 125)+pending)
+	index := usage.NewIndex(root)
+	assertUsage(t, index.Scan(now, false), "10", 1, usage.OK)
+
+	appendLog(t, path, "!\n", now)
+	assertUsage(t, index.Scan(now, false), "25", 1, usage.PartialError)
 }
 
 func TestArchiveMovePreservesUsage(t *testing.T) {

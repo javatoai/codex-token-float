@@ -3,20 +3,28 @@ package usage
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"strings"
 	"time"
 )
 
 const (
-	sessionMeta   = "session_meta"
-	turnContext   = "turn_context"
-	responseUsage = "token_usage_record"
-	tokenCount    = "token_count"
+	sessionMeta          = "session_meta"
+	turnContext          = "turn_context"
+	responseUsage        = "token_usage_record"
+	tokenCount           = "token_count"
+	logBufferSize        = 32 * 1024
+	markerOverlap        = max(len(sessionMeta), len(turnContext), len(responseUsage), len(tokenCount)) + 1
+	packedResponsePrefix = "\x00r"
+	responseIDHexDigits  = 50
 )
+
+type packedResponseID [len(packedResponsePrefix) + responseIDHexDigits/2]byte
 
 type logRecord struct {
 	kind       string
@@ -33,31 +41,37 @@ func (r logRecord) day() string {
 	return r.at.In(beijing).Format(time.DateOnly)
 }
 
-func parseRecord(line []byte) (logRecord, bool) {
-	if !bytes.Contains(line, []byte(`"session_meta"`)) &&
-		!bytes.Contains(line, []byte(`"token_usage_record"`)) &&
-		!bytes.Contains(line, []byte(`"token_count"`)) &&
-		!bytes.Contains(line, []byte(`"turn_context"`)) {
+func hasRecordMarker(line []byte, includeLegacy bool) bool {
+	return bytes.Contains(line, []byte(`"`+sessionMeta+`"`)) ||
+		bytes.Contains(line, []byte(`"`+responseUsage+`"`)) ||
+		bytes.Contains(line, []byte(`"`+turnContext+`"`)) ||
+		includeLegacy && bytes.Contains(line, []byte(`"`+tokenCount+`"`))
+}
+
+type logEntry struct {
+	Type      string    `json:"type"`
+	Timestamp time.Time `json:"timestamp"`
+	Payload   struct {
+		Type       string     `json:"type"`
+		ID         string     `json:"id"`
+		ForkedFrom string     `json:"forked_from_id"`
+		ThreadID   string     `json:"thread_id"`
+		TurnID     string     `json:"turn_id"`
+		Model      string     `json:"model"`
+		ResponseID string     `json:"response_id"`
+		Usage      tokenUsage `json:"usage"`
+		Info       *struct {
+			Cumulative tokenUsage `json:"total_token_usage"`
+		} `json:"info"`
+	} `json:"payload"`
+}
+
+func (entry *logEntry) parse(line []byte, includeLegacy bool) (logRecord, bool) {
+	if !hasRecordMarker(line, includeLegacy) {
 		return logRecord{}, false
 	}
-	var entry struct {
-		Type      string    `json:"type"`
-		Timestamp time.Time `json:"timestamp"`
-		Payload   struct {
-			Type       string     `json:"type"`
-			ID         string     `json:"id"`
-			ForkedFrom string     `json:"forked_from_id"`
-			ThreadID   string     `json:"thread_id"`
-			TurnID     string     `json:"turn_id"`
-			Model      string     `json:"model"`
-			ResponseID string     `json:"response_id"`
-			Usage      tokenUsage `json:"usage"`
-			Info       *struct {
-				Cumulative tokenUsage `json:"total_token_usage"`
-			} `json:"info"`
-		} `json:"payload"`
-	}
-	if err := json.Unmarshal(line, &entry); err != nil {
+	*entry = logEntry{}
+	if err := json.Unmarshal(line, entry); err != nil {
 		return logRecord{}, false
 	}
 	p := entry.Payload
@@ -75,18 +89,36 @@ func parseRecord(line []byte) (logRecord, bool) {
 	case entry.Type == responseUsage:
 		return logRecord{
 			kind: responseUsage, at: entry.Timestamp, threadID: p.ThreadID,
-			turnID: p.TurnID, responseID: p.ResponseID, usage: p.Usage,
+			turnID: p.TurnID, responseID: compactResponseID(p.ResponseID), usage: p.Usage,
 		}, true
-	case entry.Type == "event_msg" && p.Type == tokenCount && p.Info != nil:
+	case includeLegacy && entry.Type == "event_msg" && p.Type == tokenCount && p.Info != nil:
 		return logRecord{kind: tokenCount, at: entry.Timestamp, usage: p.Info.Cumulative}, true
 	default:
 		return logRecord{}, false
 	}
 }
 
-type checkpoint struct {
-	offset  int64
-	records []logRecord
+// Usual response IDs are 25 bytes written as lowercase hexadecimal. Keep
+// their binary form for exact deduplication and retain other IDs as text.
+func compactResponseID(id string) string {
+	const prefix = "resp_"
+	if strings.HasPrefix(id, "\x00") {
+		// Escape text IDs that could otherwise match the binary prefix.
+		return "\x00\x00" + id
+	}
+	if len(id) != len(prefix)+responseIDHexDigits || !strings.HasPrefix(id, prefix) {
+		return id
+	}
+	suffix := id[len(prefix):]
+	if strings.ContainsAny(suffix, "ABCDEF") {
+		return id
+	}
+	var packed packedResponseID
+	copy(packed[:], packedResponsePrefix)
+	if _, err := hex.Decode(packed[len(packedResponsePrefix):], []byte(suffix)); err != nil {
+		return id
+	}
+	return string(packed[:])
 }
 
 type session struct {
@@ -97,7 +129,14 @@ type session struct {
 	retry   bool
 }
 
-func scanFile(path string, previous session) (session, error) {
+func (s session) forDay(start time.Time) session {
+	if s.cursor.advanceDay(start) {
+		s.summary = s.cursor.summarize()
+	}
+	return s
+}
+
+func scanFile(path string, previous session, start time.Time, reader *bufio.Reader) (session, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return session{}, err
@@ -111,7 +150,7 @@ func scanFile(path string, previous session) (session, error) {
 		return session{}, fs.ErrInvalid
 	}
 	if sameFileVersion(previous.info, info) {
-		return previous, nil
+		return previous.forDay(start), nil
 	}
 	size := info.Size()
 	var cursor checkpoint
@@ -125,41 +164,83 @@ func scanFile(path string, previous session) (session, error) {
 			cursor = previous.cursor
 		}
 	}
+	cursor.advanceDay(start)
 	tail, err := readTail(file, size)
 	if err != nil {
 		return session{}, err
 	}
-	cursor, summary, err := readRecords(file, size, cursor)
+	cursor, summary, err := readRecords(reader, file, size, cursor)
 	if err != nil {
 		return session{}, err
 	}
 	return session{info: info, tail: tail, cursor: cursor, summary: summary}, nil
 }
 
-func readRecords(file io.ReaderAt, size int64, cursor checkpoint) (checkpoint, *fileSummary, error) {
-	reader := bufio.NewReader(io.NewSectionReader(file, cursor.offset, size-cursor.offset))
+func readRecords(reader *bufio.Reader, file io.ReaderAt, size int64, cursor checkpoint) (checkpoint, *fileSummary, error) {
+	reader.Reset(io.NewSectionReader(file, cursor.offset, size-cursor.offset))
+	cursor.pending = nil
+	// Leave the previous totals intact if the file changes during this read.
+	cursor.legacy.days = maps.Clone(cursor.legacy.days)
+	var entry logEntry
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, length, err := readLogLine(reader, file, cursor.offset)
 		if err == io.EOF {
-			if cursor.offset+int64(len(line)) != size {
+			if cursor.offset+length != size {
 				return checkpoint{}, nil, io.ErrUnexpectedEOF
 			}
 			// Show a valid final line immediately, but keep its start as the
 			// checkpoint. The next append can complete or replace that line.
-			visible := cursor.records
-			if record, ok := parseRecord(line); ok {
-				visible = append(visible[:len(visible):len(visible)], record)
+			if record, ok := entry.parse(line, !cursor.structured); ok {
+				cursor.pending = &record
 			}
-			return cursor, summarizeSession(visible), nil
+			return cursor, cursor.summarize(), nil
 		}
 		if err != nil {
 			return checkpoint{}, nil, err
 		}
-		if record, ok := parseRecord(line); ok {
-			cursor.records = append(cursor.records, record)
+		if record, ok := entry.parse(line, !cursor.structured); ok {
+			cursor.add(record)
 		}
-		cursor.offset += int64(len(line))
+		cursor.offset += length
 	}
+}
+
+// readLogLine returns a borrowed slice for short lines. It skips long lines
+// without a usage marker and rereads just the candidates for JSON decoding.
+func readLogLine(reader *bufio.Reader, file io.ReaderAt, offset int64) ([]byte, int64, error) {
+	fragment, err := reader.ReadSlice('\n')
+	length := int64(len(fragment))
+	if err != bufio.ErrBufferFull {
+		return fragment, length, err
+	}
+
+	relevant := hasRecordMarker(fragment, true)
+	for err == bufio.ErrBufferFull {
+		// Keep enough bytes to find a quoted marker split between fragments.
+		var boundary [2 * markerOverlap]byte
+		if !relevant {
+			copy(boundary[:markerOverlap], fragment[len(fragment)-markerOverlap:])
+		}
+		fragment, err = reader.ReadSlice('\n')
+		length += int64(len(fragment))
+		if !relevant {
+			head := copy(boundary[markerOverlap:], fragment)
+			relevant = hasRecordMarker(fragment, true) || hasRecordMarker(boundary[:markerOverlap+head], true)
+		}
+	}
+	if !relevant || (err != nil && err != io.EOF) {
+		return nil, length, err
+	}
+
+	line := make([]byte, length)
+	n, readErr := file.ReadAt(line, offset)
+	if readErr != nil && readErr != io.EOF {
+		return nil, length, readErr
+	}
+	if n != len(line) {
+		return nil, length, io.ErrUnexpectedEOF
+	}
+	return line, length, err
 }
 
 func readTail(file *os.File, end int64) ([]byte, error) {

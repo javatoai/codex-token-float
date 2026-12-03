@@ -57,7 +57,11 @@ func (app *counterWindow) countsForView(c *ui.Context, window *mygo.Window, with
 		}
 	}
 	if moving {
-		c.AnimationFrame()
+		if app.frameInterval > 0 {
+			c.After(app.frameInterval)
+		} else {
+			c.AnimationFrame()
+		}
 	}
 	return counts
 }
@@ -100,16 +104,15 @@ func (app *counterWindow) render(c *ui.Context) {
 	// details in a native flyout with room outside the short counter window.
 	wantDetails := app.tapDetails
 	ui.TooltipBase(c, row, func(ui.Element) { wantDetails = true })
-	if app.details != nil && wantDetails != app.wantDetails {
+	if app.window != nil && wantDetails != app.wantDetails {
 		app.wantDetails = wantDetails
 		app.window.Update(func() {
 			if app.quitting {
 				return
 			}
 			if app.wantDetails && !app.cardView && app.window.IsVisible() {
-				app.details.ShowInactive()
-				app.details.Invalidate()
-			} else {
+				app.showDetails()
+			} else if app.details != nil {
 				app.details.Hide()
 			}
 		})

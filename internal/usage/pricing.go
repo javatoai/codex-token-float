@@ -2,6 +2,7 @@ package usage
 
 import (
 	"math/big"
+	"math/bits"
 	"slices"
 )
 
@@ -69,9 +70,11 @@ type costTally struct {
 }
 
 type costAmount struct {
-	// One unit is 1/1,000,000 of a cent. The integer is immutable because
-	// tallies are copied by value when read from the index.
-	units      *big.Int
+	// One unit is 1/1,000,000 of a cent. The overflow value is immutable
+	// so that tallies can still be copied by value.
+	units      uint64
+	large      *big.Int
+	known      bool
 	incomplete bool
 }
 
@@ -135,27 +138,43 @@ func (c costTally) estimate(logsIncomplete bool) (APICost, APICostBreakdown) {
 }
 
 func (c *costAmount) addTokens(tokens, centsPerMillion uint64) {
-	if tokens == 0 && c.units != nil {
+	if high, low := bits.Mul64(tokens, centsPerMillion); high == 0 {
+		c.add(costAmount{units: low, known: true})
 		return
 	}
 	var count, rate big.Int
 	units := new(big.Int).Mul(count.SetUint64(tokens), rate.SetUint64(centsPerMillion))
-	c.add(costAmount{units: units})
+	c.add(costAmount{large: units, known: true})
 }
 
 func (c *costAmount) add(other costAmount) {
 	c.incomplete = c.incomplete || other.incomplete
-	if c.units == nil {
-		c.units = other.units
-	} else if other.units != nil {
-		c.units = new(big.Int).Add(c.units, other.units)
+	if !other.known {
+		return
 	}
+	c.known = true
+	sum, carry := bits.Add64(c.units, other.units, 0)
+	if c.large == nil && other.large == nil && carry == 0 {
+		c.units = sum
+		return
+	}
+	var left, right big.Int
+	c.large = new(big.Int).Add(c.bigUnits(&left), other.bigUnits(&right))
+	c.units = 0
+}
+
+func (c costAmount) bigUnits(scratch *big.Int) *big.Int {
+	if c.large != nil {
+		return c.large
+	}
+	return scratch.SetUint64(c.units)
 }
 
 func (c costAmount) estimate(incomplete bool) APICost {
 	result := APICost{Incomplete: c.incomplete || incomplete}
-	if c.units != nil {
-		amount := new(big.Rat).SetFrac(c.units, big.NewInt(100_000_000))
+	if c.known {
+		var units big.Int
+		amount := new(big.Rat).SetFrac(c.bigUnits(&units), big.NewInt(100_000_000))
 		result.USD = new(amount.FloatString(2))
 	} else if !result.Incomplete {
 		result.USD = new("0.00")

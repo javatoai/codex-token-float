@@ -207,7 +207,10 @@ func TestTokenViewsRollTogetherOverTheAdaptiveDuration(t *testing.T) {
 			before.Breakdown.InputTokens = new("9000")
 			after := countSnapshot(day, 50_000)
 			after.Breakdown.InputTokens = new("45000")
-			app := &counterWindow{snapshot: before, cardView: layout == "card", settings: defaultSettings()}
+			app := &counterWindow{
+				snapshot: before, cardView: layout == "card", settings: defaultSettings(),
+				frameInterval: softwareFrameInterval,
+			}
 			app.settings.RefreshSeconds = 5
 			width, height := app.windowSize()
 			view := app.render
@@ -217,16 +220,16 @@ func TestTokenViewsRollTogetherOverTheAdaptiveDuration(t *testing.T) {
 			}
 			preview := ui.NewTester(view, width, height)
 			app.setSnapshot(after, preview.Now(), true)
-			preview.Advance(3750 * time.Millisecond)
 			preview.Frame()
-			if !preview.HasText("2,0000") || !preview.FramePending() {
-				t.Fatalf("total should still be rolling after 3.75 seconds: %v", preview.Texts())
+			sampleAt := 112 * softwareFrameInterval
+			preview.Advance(sampleAt)
+			if !preview.HasText("1,9955") {
+				t.Fatalf("total should keep rolling at the scheduled frame: %v", preview.Texts())
 			}
-			if layout != "compact" && !preview.HasText("1,8000") {
+			if layout != "compact" && !preview.HasText("1,7959") {
 				t.Fatalf("input count should use the same progress as the total: %v", preview.Texts())
 			}
-			preview.Advance(11250 * time.Millisecond)
-			preview.Frame()
+			preview.Advance(15*time.Second - sampleAt + softwareFrameInterval)
 			if !preview.HasText("5,0000") || preview.FramePending() {
 				t.Fatalf("total should settle at the target after fifteen seconds: %v", preview.Texts())
 			}

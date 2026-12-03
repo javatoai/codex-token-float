@@ -50,6 +50,21 @@ func TestAPICostPrecision(t *testing.T) {
 	}
 }
 
+func TestCostAmountPromotesOverflowWithoutChangingEarlierTally(t *testing.T) {
+	var amount costAmount
+	amount.addTokens(math.MaxUint64, 1)
+	amount.addTokens(100_000_000, 1)
+	saved := amount
+	amount.addTokens(100_000_000, 1)
+
+	if cost := amount.estimate(false); cost.USD == nil || *cost.USD != "184467440739.10" {
+		t.Fatalf("unexpected accumulated cost: %+v", cost)
+	}
+	if cost := saved.estimate(false); cost.USD == nil || *cost.USD != "184467440738.10" {
+		t.Fatalf("accumulating more usage changed the saved cost: %+v", cost)
+	}
+}
+
 func TestMissingSubdivisionsDoNotInvalidateParentCosts(t *testing.T) {
 	usage := tokenUsage{
 		Total: new(uint64(1_100_000)), Input: new(uint64(1_000_000)),

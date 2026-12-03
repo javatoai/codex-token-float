@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -15,15 +16,16 @@ import (
 )
 
 const (
-	appName      = "Codex Token Float"
-	windowWidth  = 330
-	windowHeight = 76
-	detailsWidth = 344
+	appName               = "Codex Token Float"
+	windowWidth           = 330
+	windowHeight          = 76
+	detailsWidth          = 344
+	detailsGap            = 4
+	softwareFrameInterval = time.Second / 30
 )
 
 type counterWindow struct {
 	window           *mygo.Window
-	anchor           *mygo.Window
 	details          *mygo.Window
 	priceWindow      *mygo.Window
 	refresh          chan<- struct{}
@@ -34,6 +36,7 @@ type counterWindow struct {
 	animation        countAnimation
 	detailAnimations [detailCount]countAnimation
 	countPace        countPace
+	frameInterval    time.Duration
 	cardView         bool
 	tapDetails       bool
 	wantDetails      bool
@@ -57,6 +60,16 @@ func Run(root string) error {
 
 	settingsPath := filepath.Join(dataDir, "settings.json")
 	settings := loadSettings(settingsPath)
+	if runtime.GOOS == "windows" {
+		// These small native surfaces do not need a dedicated GPU renderer.
+		if _, configured := os.LookupEnv("MYGO_GPU"); !configured {
+			_ = os.Setenv("MYGO_GPU", "0")
+		}
+	}
+	var frameInterval time.Duration
+	if os.Getenv("MYGO_GPU") == "0" {
+		frameInterval = softwareFrameInterval
+	}
 	mygo.App.SetLanguages("zh-Hans")
 	var launchErr error
 	mygo.App.WhenReady(func() {
@@ -67,7 +80,7 @@ func Run(root string) error {
 		intervalChanges := make(chan time.Duration, 1)
 		app := &counterWindow{
 			refresh: refresh, intervalChanges: intervalChanges, cardView: true,
-			settingsPath: settingsPath, settings: settings,
+			settingsPath: settingsPath, settings: settings, frameInterval: frameInterval,
 		}
 		app.createWindow()
 		_ = app.window.SetIcon(assets.Icon)
@@ -82,35 +95,32 @@ func Run(root string) error {
 			return
 		}
 
-		width, height := app.detailSize()
-		app.details = mygo.NewFlyout(mygo.FlyoutOptions{
-			Parent: app.window, Width: width, Height: height, Hidden: true,
-			Anchor:    mygo.Rectangle{Width: windowWidth, Height: windowHeight},
-			Placement: mygo.PlacementBottom, Gap: 4, Shadow: true,
-			Content: ui.View(app.renderDetails),
-		})
 		app.window.OnClose(func(e *mygo.CloseEvent) {
 			if !app.quitting {
 				e.PreventDefault()
 				app.hide()
 			}
 		})
-		app.details.OnClose(func(e *mygo.CloseEvent) {
-			if !app.quitting {
-				e.PreventDefault()
-				app.hideDetails()
-			}
-		})
+		if runtime.GOOS == "windows" {
+			app.window.OnMove(func() {
+				if !app.quitting && app.details != nil && app.details.IsVisible() {
+					app.resizeDetailsWindow(app.detailSize())
+				}
+			})
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 			app.quitting = true
-			app.rememberPosition()
 		})
 		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 			cancel()
 			tray.Destroy()
 		})
-		app.window.Show()
+		if runtime.GOOS == "windows" {
+			app.window.ShowInactive()
+		} else {
+			app.window.Show()
+		}
 		go monitor(ctx, root, settings.interval(), intervalChanges, refresh, func(snapshot usage.Snapshot) {
 			app.window.Update(func() {
 				if app.quitting {
@@ -145,54 +155,31 @@ func (app *counterWindow) detailSize() (int, int) {
 func (app *counterWindow) updateDetails(oldWidth, oldHeight int) {
 	width, height := app.detailSize()
 	if width != oldWidth || height != oldHeight {
-		app.details.SetSize(width, height)
 		if app.cardView {
 			app.resizeWindow(width, height)
 		}
+		if app.details != nil {
+			app.resizeDetailsWindow(width, height)
+		}
 	}
-	app.details.Invalidate()
+	if app.details != nil && app.details.IsVisible() {
+		app.details.Invalidate()
+	}
 }
 
 func (app *counterWindow) createWindow() {
 	width, height := app.windowSize()
 	options := mygo.WindowOptions{
 		Title: appName, Width: width, Height: height, StateKey: "main",
-		Frameless: true, Transparent: true, DisableShadow: true, AlwaysOnTop: true,
+		Frameless: true, Transparent: runtime.GOOS != "windows", DisableShadow: true, AlwaysOnTop: true,
 		DisableResize: true, DisableMinimize: true, DisableMaximize: true, DisableFullScreen: true,
 		SkipTaskbar: true, Hidden: true, Content: ui.View(app.render),
 	}
-	if runtime.GOOS != "windows" {
-		app.window = mygo.NewWindow(options)
-		app.resizeWindow(width, height)
-		return
-	}
-
-	// On Windows, MyGO's native flyouts use an alpha-composited surface.
-	// A hidden owner provides the centered position and persists its bounds.
-	options.Content = ui.View(func(*ui.Context) {})
-	app.anchor = mygo.NewWindow(options)
-	app.window = mygo.NewFlyout(mygo.FlyoutOptions{
-		Parent: app.anchor, Width: width, Height: height,
-		Hidden: true, Content: ui.View(app.render),
-	})
-	app.window.SetAlwaysOnTop(true)
-}
-
-func (app *counterWindow) rememberPosition() {
-	if app.anchor != nil && app.window.IsVisible() {
-		x, y := app.window.Position()
-		app.anchor.SetPosition(x, y)
-	}
+	app.window = newFloatingWindow(options)
+	app.resizeWindow(width, height)
 }
 
 func (app *counterWindow) resizeWindow(width, height int) {
-	if app.anchor != nil {
-		// SetSize places a flyout at its owner again. Move the owner to
-		// the dragged position first, then let MyGO fit it to the display.
-		app.rememberPosition()
-		app.window.SetSize(width, height)
-		return
-	}
 	b := app.window.Bounds()
 	work := mygo.Screen.DisplayMatching(b).WorkArea
 	b.Width, b.Height = width, height
@@ -216,18 +203,39 @@ func (app *counterWindow) setCardView(card bool) {
 
 func (app *counterWindow) hideDetails() {
 	app.tapDetails, app.wantDetails = false, false
-	app.details.Hide()
+	if app.details != nil {
+		app.details.Hide()
+	}
+}
+
+func (app *counterWindow) showDetails() {
+	width, height := app.detailSize()
+	if app.details == nil {
+		app.details = app.newDetailsWindow(width, height)
+		app.details.OnClose(func(e *mygo.CloseEvent) {
+			if !app.quitting {
+				e.PreventDefault()
+				app.hideDetails()
+			}
+		})
+	}
+	app.resizeDetailsWindow(width, height)
+	app.details.ShowInactive()
+	app.details.Invalidate()
 }
 
 func (app *counterWindow) show() {
-	app.window.Show()
-	app.window.Focus()
+	if runtime.GOOS == "windows" {
+		app.window.ShowInactive()
+	} else {
+		app.window.Show()
+		app.window.Focus()
+	}
 	app.window.Invalidate()
 }
 
 func (app *counterWindow) hide() {
 	app.resetAnimations()
-	app.rememberPosition()
 	app.hideDetails()
 	app.window.Hide()
 }

@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,7 +49,8 @@ func SessionsDir() string {
 type Index struct {
 	root  string
 	files map[string]session
-	days  map[string]tally
+	date  string
+	daily tally
 }
 
 func NewIndex(root string) *Index {
@@ -58,17 +60,20 @@ func NewIndex(root string) *Index {
 // Scan updates the index and returns a snapshot. A single goroutine owns the index.
 func (i *Index) Scan(now time.Time, rebuild bool) Snapshot {
 	now = now.In(beijing)
-	date := now.Format(time.DateOnly)
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, beijing)
+	date := start.Format(time.DateOnly)
 	files := make(map[string]session, len(i.files))
-	active, activeErrors := i.scanRoot(i.root, files, rebuild)
+	reader := bufio.NewReaderSize(nil, logBufferSize)
+	active, activeErrors := i.scanRoot(i.root, files, start, rebuild, reader)
 	archiveRoot := filepath.Join(filepath.Dir(i.root), "archived_sessions")
-	archived, archiveErrors := i.scanRoot(archiveRoot, files, rebuild)
-	if i.days == nil || filesChanged(i.files, files) {
-		i.days = indexDays(files)
+	archived, archiveErrors := i.scanRoot(archiveRoot, files, start, rebuild, reader)
+	if i.date != date || filesChanged(i.files, files) {
+		i.daily = indexDay(files, start)
+		i.date = date
 	}
 	i.files = files
 
-	daily := i.days[date]
+	daily := i.daily
 	total := strconv.FormatUint(daily.tokens, 10)
 	snapshot := Snapshot{
 		Date: date, UpdatedAt: now.Format(time.TimeOnly),
@@ -103,7 +108,7 @@ func (i *Index) Scan(now time.Time, rebuild bool) Snapshot {
 	return snapshot
 }
 
-func (i *Index) scanRoot(root string, files map[string]session, rebuild bool) (bool, int) {
+func (i *Index) scanRoot(root string, files map[string]session, start time.Time, rebuild bool, reader *bufio.Reader) (bool, int) {
 	var available bool
 	var failed int
 	var unreadableDirs []string
@@ -130,7 +135,7 @@ func (i *Index) scanRoot(root string, files map[string]session, rebuild bool) (b
 				previous = i.findMovedFile(info)
 			}
 			var updated session
-			updated, err = updateSession(path, info, previous, rebuild)
+			updated, err = updateSession(path, info, previous, start, rebuild, reader)
 			if err == nil {
 				files[path] = updated
 				return nil
@@ -183,16 +188,16 @@ func sameFileVersion(previous, current fs.FileInfo) bool {
 		current.ModTime().Equal(previous.ModTime()) && os.SameFile(previous, current)
 }
 
-func updateSession(path string, info fs.FileInfo, previous session, rebuild bool) (session, error) {
-	if rebuild || previous.retry {
+func updateSession(path string, info fs.FileInfo, previous session, start time.Time, rebuild bool, reader *bufio.Reader) (session, error) {
+	if rebuild || previous.retry || previous.cursor.start.After(start) {
 		previous = session{}
 	}
 	// On Windows, a directory entry can report the old size while a writer
 	// keeps the file open. Verify the version using the open file there.
 	if runtime.GOOS != "windows" && sameFileVersion(previous.info, info) {
-		return previous, nil
+		return previous.forDay(start), nil
 	}
-	return scanFile(path, previous)
+	return scanFile(path, previous, start, reader)
 }
 
 func FormatTokens(digits string) string {
