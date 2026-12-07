@@ -1,30 +1,50 @@
+<img src="assets/icon.png" width="96" alt="Codex Token 计数">
+
 # Codex Token Float
 
-Codex Token Float 是一个桌面悬浮计数器。使用 Codex 时，抬眼就能看到今天用了多少 Token，想看细节时也可以随手展开。
+在桌面随时查看 Codex 今天用了多少 Token、缓存命中率，以及按模型单价估算的美元金额。浮窗始终置顶，可以拖动并记住位置。
 
-## 下载与打开
+## 下载
 
-- **Windows x64** 下载便携版 `.exe`，双击即可打开。 [下载 Windows 版](https://github.com/javatoai/codex-token-float/releases/download/v0.3.2/Codex-Token-Float-0.3.2-windows-x64.exe)
-- **macOS 13 或更新版本** Apple 芯片和 Intel 芯片使用同一个 `.dmg`。打开后把「Codex Token Float」拖到「应用程序」。 [下载 Mac 版](https://github.com/javatoai/codex-token-float/releases/download/v0.3.2/Codex-Token-Float-0.3.2-macos-universal.dmg)
+| 系统 | 下载 | 打开方式 |
+| --- | --- | --- |
+| Windows x64 | [便携版 EXE](https://github.com/javatoai/codex-token-float/releases/download/v0.3.3/Codex-Token-Float-0.3.3-windows-x64.exe) | 双击运行。 |
+| macOS 13 或更新版本 | [通用版 DMG](https://github.com/javatoai/codex-token-float/releases/download/v0.3.3/Codex-Token-Float-0.3.3-macos-universal.dmg) | 打开 DMG 后将应用拖到「应用程序」，支持 Apple 芯片与 Intel。 |
 
-## 日常使用
+历史版本可在 [Releases](https://github.com/javatoai/codex-token-float/releases) 查看。
 
-- **弹框视图** 平时只显示今日总量。鼠标悬停或轻点「今日」，可在下方展开明细。
-- **卡片视图（启动默认）** 常驻显示今日 Token、API 金额估算和完整的用量明细。
-- 右键悬浮窗可切换视图、显示或隐藏美元金额、选择每 1 秒、2 秒或 5 秒刷新，也可以立即刷新。刷新频率和美元显示状态会保留到下次启动。
-- 右键选择「模型单价」可以查看费用估算所用的价目表，单位为美元／百万 Token。
-- 窗口始终置顶，可以拖到顺手的位置，下次打开时会恢复。
-- 从 Windows 托盘或 Mac 菜单栏的应用图标，可显示、隐藏、立即刷新或退出。
-- 程序运行期间重复打开时，继续使用已有浮窗。
+## 使用浮窗
 
-## 看懂用量
+- 启动默认打开「卡片视图」，显示今日总量、缓存命中率和输入、输出明细。
+- 「弹框视图」只显示今日 Token 总量。系统支持透明底色时，桌面可直接透过计数条的背景。通过右键菜单切换到「卡片视图」查看明细。
+- 右键菜单可以选择每 1、2 或 5 秒刷新，也可以立即刷新。用「显示美元金额」切换费用显示。默认每 2 秒刷新并显示美元金额，这两项设置会保留到下次启动。
+- 右键选择「模型单价」可查看估算所用的价目表，单位为美元／百万 Token。关闭美元显示后仍可打开价目表。
+- 右键选择「打开仓库源码」可在默认浏览器中打开项目的 GitHub 仓库。
+- 使用 Windows 托盘或 macOS 菜单栏图标显示、隐藏、刷新或退出。程序只保留一个运行实例。
 
-| 显示项 | 含义 |
-| --- | --- |
-| 今日总 Token | 当天的输入和输出总用量，按四位分组显示，例如 `1,2345,6789`。 |
-| 美元金额 | 今日本地 Codex 用量的 API 费用估算，包含订阅内使用。明细的中间列按每条用量对应的模型单价汇总。部分用量无法计价时标为「部分」。 |
-| 输入总量 | 包含命中缓存和未命中输入。有缓存写入用量时会单独列出。 |
-| 输出总量 | 分别列出推理和非推理输出。 |
-| 缓存命中率 | 命中缓存的 Token 占输入总量的比例，保留两位小数。 |
+Token 数字随新增用量递增。选择每 5 秒刷新时，一批新增量会在 15 秒内逐步显示。动画中再次读到新增用量时，数字可以先短暂提速，再继续用 15 秒追平。
 
-用量按北京时间划分，默认每两秒检查一次并显示美元金额。选择每 5 秒刷新时，新增 Token 用 15 秒递增展示。滚动中又读到新增用量时，数字会先短暂提速，再留出 15 秒缓慢追平。统计在本机完成，记录有缺口时会在明细中提示。
+## 统计和计价
+
+应用在本机读取 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 内的 JSONL 会话记录，按北京时间统计当天用量。设置了 `CODEX_HOME` 时，从该目录下读取。Token 数字按四位分组显示，例如 `1,2345,6789`。
+
+按每条记录对应的模型估算费用。未缓存输入、缓存命中和输出各自按「Token 数 ÷ 1,000,000 × 对应单价」计算，再汇总为美元金额。缓存写入计入未缓存输入，推理与非推理都计入输出。
+
+订阅内的用量也参与 API 费用估算，实际扣费以账单为准。日志存在缺口时，明细会提示。只有部分记录可计价时，金额会标记为「部分」。
+
+## 从源码运行
+
+使用 `go.mod` 指定的 Go 版本，在仓库根目录运行。
+
+```sh
+go run ./cmd/codex-token-float
+go test ./...
+```
+
+只查看今日统计的 JSON，可以运行 `go run ./cmd/codex-token-float --print-today`。
+
+本地打包需要 Python 3.11 或更新版本。Windows 使用 `python scripts/package.py --target windows/amd64`，macOS 使用 `python3 scripts/package.py --target darwin/universal`。安装包和 SHA-256 校验文件生成在 `dist/` 下。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。

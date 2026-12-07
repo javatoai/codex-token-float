@@ -17,30 +17,28 @@ import (
 
 const (
 	appName               = "Codex Token Float"
-	windowWidth           = 330
-	windowHeight          = 76
+	compactWidth          = 256
+	compactHeight         = 46
+	compactOpacity        = 0.86
 	detailsWidth          = 344
-	detailsGap            = 4
 	softwareFrameInterval = time.Second / 30
 )
 
 type counterWindow struct {
-	window           *mygo.Window
-	details          *mygo.Window
-	priceWindow      *mygo.Window
-	refresh          chan<- struct{}
-	intervalChanges  chan time.Duration
-	settingsPath     string
-	settings         desktopSettings
-	snapshot         usage.Snapshot
-	animation        countAnimation
-	detailAnimations [detailCount]countAnimation
-	countPace        countPace
-	frameInterval    time.Duration
-	cardView         bool
-	tapDetails       bool
-	wantDetails      bool
-	quitting         bool
+	window                *mygo.Window
+	priceWindow           *mygo.Window
+	refresh               chan<- struct{}
+	intervalChanges       chan time.Duration
+	settingsPath          string
+	settings              desktopSettings
+	snapshot              usage.Snapshot
+	animation             countAnimation
+	detailAnimations      [detailCount]countAnimation
+	countPace             countPace
+	frameInterval         time.Duration
+	cardView              bool
+	transparentBackground bool
+	quitting              bool
 }
 
 func Run(root string) error {
@@ -101,19 +99,14 @@ func Run(root string) error {
 				app.hide()
 			}
 		})
-		if runtime.GOOS == "windows" {
-			app.window.OnMove(func() {
-				if !app.quitting && app.details != nil && app.details.IsVisible() {
-					app.resizeDetailsWindow(app.detailSize())
-				}
-			})
-		}
 		ctx, cancel := context.WithCancel(context.Background())
+		stopThemeUpdates := mygo.Theme.OnUpdated(app.updateWindowTransparency)
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 			app.quitting = true
 		})
 		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 			cancel()
+			stopThemeUpdates()
 			tray.Destroy()
 		})
 		if runtime.GOOS == "windows" {
@@ -126,11 +119,11 @@ func Run(root string) error {
 				if app.quitting {
 					return
 				}
-				oldWidth, oldHeight := app.detailSize()
+				oldWidth, oldHeight := app.windowSize()
 				animate := app.window.IsVisible() && !mygo.Theme.Preferences().ReduceMotion
 				app.setSnapshot(snapshot, time.Now(), animate)
 				app.window.SetTitle("北京时间今日 " + app.value() + " tokens")
-				app.updateDetails(oldWidth, oldHeight)
+				app.resizeWindowIfNeeded(oldWidth, oldHeight)
 			})
 		})
 	})
@@ -143,27 +136,15 @@ func Run(root string) error {
 
 func (app *counterWindow) windowSize() (int, int) {
 	if app.cardView {
-		return app.detailSize()
+		return detailWidth(app.snapshot, app.settings.ShowUSD), detailHeight(app.snapshot)
 	}
-	return windowWidth, windowHeight
+	return compactWidth, compactHeight
 }
 
-func (app *counterWindow) detailSize() (int, int) {
-	return detailWidth(app.snapshot, app.settings.ShowUSD), detailHeight(app.snapshot)
-}
-
-func (app *counterWindow) updateDetails(oldWidth, oldHeight int) {
-	width, height := app.detailSize()
+func (app *counterWindow) resizeWindowIfNeeded(oldWidth, oldHeight int) {
+	width, height := app.windowSize()
 	if width != oldWidth || height != oldHeight {
-		if app.cardView {
-			app.resizeWindow(width, height)
-		}
-		if app.details != nil {
-			app.resizeDetailsWindow(width, height)
-		}
-	}
-	if app.details != nil && app.details.IsVisible() {
-		app.details.Invalidate()
+		app.resizeWindow(width, height)
 	}
 }
 
@@ -176,7 +157,23 @@ func (app *counterWindow) createWindow() {
 		SkipTaskbar: true, Hidden: true, Content: ui.View(app.render),
 	}
 	app.window = newFloatingWindow(options)
+	app.updateWindowTransparency()
 	app.resizeWindow(width, height)
+}
+
+func (app *counterWindow) updateWindowTransparency() {
+	if app.quitting {
+		return
+	}
+	prefs := mygo.Theme.Preferences()
+	allowTransparency := !app.cardView && !prefs.ReduceTransparency && !prefs.HighContrast
+	app.transparentBackground = allowTransparency && supportsTransparentBackground(app.window)
+	opacity := 1.0
+	if allowTransparency && !app.transparentBackground {
+		opacity = compactOpacity
+	}
+	app.window.SetOpacity(opacity)
+	app.window.Invalidate()
 }
 
 func (app *counterWindow) resizeWindow(width, height int) {
@@ -196,32 +193,9 @@ func (app *counterWindow) setCardView(card bool) {
 			return
 		}
 		app.cardView = card
-		app.hideDetails()
 		app.resizeWindow(app.windowSize())
+		app.updateWindowTransparency()
 	})
-}
-
-func (app *counterWindow) hideDetails() {
-	app.tapDetails, app.wantDetails = false, false
-	if app.details != nil {
-		app.details.Hide()
-	}
-}
-
-func (app *counterWindow) showDetails() {
-	width, height := app.detailSize()
-	if app.details == nil {
-		app.details = app.newDetailsWindow(width, height)
-		app.details.OnClose(func(e *mygo.CloseEvent) {
-			if !app.quitting {
-				e.PreventDefault()
-				app.hideDetails()
-			}
-		})
-	}
-	app.resizeDetailsWindow(width, height)
-	app.details.ShowInactive()
-	app.details.Invalidate()
 }
 
 func (app *counterWindow) show() {
@@ -236,7 +210,6 @@ func (app *counterWindow) show() {
 
 func (app *counterWindow) hide() {
 	app.resetAnimations()
-	app.hideDetails()
 	app.window.Hide()
 }
 
@@ -264,7 +237,7 @@ func (app *counterWindow) changeSettings(change func(*desktopSettings)) {
 			})
 			return
 		}
-		oldWidth, oldHeight := app.detailSize()
+		oldWidth, oldHeight := app.windowSize()
 		app.settings = next
 		if next.RefreshSeconds != previous.RefreshSeconds {
 			interval := next.interval()
@@ -276,7 +249,7 @@ func (app *counterWindow) changeSettings(change func(*desktopSettings)) {
 			}
 			app.intervalChanges <- interval
 		}
-		app.updateDetails(oldWidth, oldHeight)
+		app.resizeWindowIfNeeded(oldWidth, oldHeight)
 	})
 }
 

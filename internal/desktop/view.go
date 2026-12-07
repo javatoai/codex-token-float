@@ -4,7 +4,6 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/javatoai/codex-token-float/internal/usage"
 )
@@ -28,12 +27,12 @@ type renderedCounts struct {
 	details [detailCount]string
 }
 
-func (app *counterWindow) countsForView(c *ui.Context, window *mygo.Window, withDetails bool) renderedCounts {
+func (app *counterWindow) countsForView(c *ui.Context) renderedCounts {
 	reduced := c.Preferences().ReduceMotion
 	if reduced {
 		app.resetAnimations()
 	}
-	animate := !reduced && (window == nil || window.IsVisible())
+	animate := !reduced && (app.window == nil || app.window.IsVisible())
 	now := c.Now()
 	moving := false
 	display := func(animation countAnimation, exact string) string {
@@ -47,7 +46,7 @@ func (app *counterWindow) countsForView(c *ui.Context, window *mygo.Window, with
 	}
 
 	counts := renderedCounts{total: display(app.animation, app.value())}
-	if withDetails {
+	if app.cardView {
 		for i, value := range detailValues(app.snapshot.Breakdown) {
 			if value == nil {
 				counts.details[i] = "—"
@@ -67,59 +66,48 @@ func (app *counterWindow) countsForView(c *ui.Context, window *mygo.Window, with
 }
 
 func (app *counterWindow) render(c *ui.Context) {
-	counts := app.countsForView(c, app.window, app.cardView)
+	counts := app.countsForView(c)
+	viewMenu := func(m *ui.Menu) { app.viewMenu(c, m) }
 	if app.cardView {
-		app.detailsCard(c, counts).DragWindow().ContextMenu(app.viewMenu)
+		app.detailsCard(c, counts).DragWindow().ContextMenu(viewMenu)
 		return
 	}
 
 	theme := c.Theme()
-	c.Root().Background(theme.Surface)
-	labelColor, valueColor := ui.Hex("#557086"), ui.Hex("#102437")
-	if theme.Dark {
-		labelColor, valueColor = ui.Hex("#9db3c7"), ui.Hex("#f5fbff")
+	background := theme.Surface
+	if app.transparentBackground {
+		background = ui.Transparent
 	}
-	const labelSize, valueWeight, digitFeatures = 13, 740, "tnum"
+	c.Root().Background(background)
+	labelColor, valueColor := ui.Hex("#40596D"), ui.Hex("#102437")
+	if theme.Dark {
+		labelColor, valueColor = ui.Hex("#b4c9db"), ui.Hex("#f5fbff")
+	}
+	const labelSize, labelWeight, valueWeight, digitFeatures = 13, 600, 740, "tnum"
+	const sidePadding, gap = 12, 8
 	target := app.value()
 	fontSize := max(14, 23-0.75*float32(max(0, len(target)-12)))
 	// Reserve the target width so a new digit or comma does not move the labels mid-animation.
 	width, _ := c.MeasureText(0, ui.Span{Text: target, Size: fontSize, Weight: valueWeight, Features: digitFeatures})
 	valueWidth := float32(math.Ceil(float64(width)))
+	todayWidth, _ := c.MeasureText(0, ui.Span{Text: "今日", Size: labelSize, Weight: labelWeight})
+	unitWidth, _ := c.MeasureText(0, ui.Span{Text: "tokens", Size: labelSize, Weight: labelWeight})
+	availableWidth := float32(compactWidth-2*(sidePadding+gap)) - todayWidth - unitWidth
+	if valueWidth > availableWidth {
+		fontSize *= availableWidth / valueWidth
+		valueWidth = availableWidth
+	}
 	// Centering the line boxes leaves the smaller glyphs visibly high.
 	labelOffset := (fontSize - labelSize) * 0.3
-	row := ui.Row(c).Fill().Center().Gap(8).DragWindow().ContextMenu(app.viewMenu).Children(func() {
-		today := ui.ButtonBase(c).Padding(10, 4).Cursor(ui.CursorPointer).
-			Description("展开或收起 Token 明细").Children(func() {
-			ui.Text(c, "今日").FontSize(labelSize).FontWeight(600).TextColor(labelColor).Translate(0, labelOffset)
-		})
-		if today.Clicked() {
-			app.tapDetails = !app.tapDetails
-		}
+	ui.Row(c).Fill().Center().Padding(0, sidePadding).Gap(gap).DragWindow().ContextMenu(viewMenu).Children(func() {
+		ui.Text(c, "今日").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
 		ui.Text(c, counts.total).Width(valueWidth).TextAlign(ui.End).
 			FontSize(fontSize).FontWeight(valueWeight).FontFeatures(digitFeatures).TextColor(valueColor)
-		ui.Text(c, "tokens").FontSize(labelSize).FontWeight(600).TextColor(labelColor).Translate(0, labelOffset)
+		ui.Text(c, "tokens").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
 	})
-
-	// Use the toolkit's hover delay and dismissal rules, then show the
-	// details in a native flyout with room outside the short counter window.
-	wantDetails := app.tapDetails
-	ui.TooltipBase(c, row, func(ui.Element) { wantDetails = true })
-	if app.window != nil && wantDetails != app.wantDetails {
-		app.wantDetails = wantDetails
-		app.window.Update(func() {
-			if app.quitting {
-				return
-			}
-			if app.wantDetails && !app.cardView && app.window.IsVisible() {
-				app.showDetails()
-			} else if app.details != nil {
-				app.details.Hide()
-			}
-		})
-	}
 }
 
-func (app *counterWindow) viewMenu(m *ui.Menu) {
+func (app *counterWindow) viewMenu(c *ui.Context, m *ui.Menu) {
 	if m.Item("卡片视图").Checked(app.cardView).Chosen() {
 		app.setCardView(true)
 	}
@@ -143,10 +131,10 @@ func (app *counterWindow) viewMenu(m *ui.Menu) {
 	if m.Item("立即刷新").Chosen() {
 		app.requestRefresh()
 	}
-}
-
-func (app *counterWindow) renderDetails(c *ui.Context) {
-	app.detailsCard(c, app.countsForView(c, app.details, true))
+	m.Separator()
+	if m.Item("打开仓库源码").Chosen() {
+		c.OpenURL("https://github.com/javatoai/codex-token-float")
+	}
 }
 
 func (app *counterWindow) detailsCard(c *ui.Context, counts renderedCounts) ui.Element {

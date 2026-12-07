@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,9 +12,10 @@ import (
 
 func TestCompactBackgroundMatchesCard(t *testing.T) {
 	app := &counterWindow{snapshot: countSnapshot("2026-11-05", 1234), settings: defaultSettings()}
-	compact := ui.NewTester(app.render, windowWidth, windowHeight)
-	width, height := app.detailSize()
-	card := ui.NewTester(app.renderDetails, width, height)
+	compact := ui.NewTester(app.render, compactWidth, compactHeight)
+	cardApp := &counterWindow{snapshot: app.snapshot, settings: app.settings, cardView: true}
+	width, height := cardApp.windowSize()
+	card := ui.NewTester(cardApp.render, width, height)
 	for _, dark := range []bool{false, true} {
 		compact.SetDark(dark)
 		card.SetDark(dark)
@@ -22,11 +24,81 @@ func TestCompactBackgroundMatchesCard(t *testing.T) {
 			t.Errorf("dark=%v: compact background = %v, want opaque card background %v", dark, got, want)
 		}
 	}
+	app.transparentBackground = true
+	compact.Frame()
+	if got := compact.Image().RGBAAt(0, 0); got.A != 0 {
+		t.Fatalf("transparent compact background = %v", got)
+	}
+	if !compact.HasText("1234") {
+		t.Fatal("Token count is missing from the transparent view")
+	}
+}
+
+func TestCompactCounterInteraction(t *testing.T) {
+	app := &counterWindow{snapshot: countSnapshot("2026-11-05", 1234), settings: defaultSettings()}
+	compact := ui.NewTester(app.render, compactWidth, compactHeight)
+	label, ok := compact.Find("今日")
+	if !ok {
+		t.Fatal("today label is missing")
+	}
+	x, y := label.X+label.W/2, label.Y+label.H/2
+	compact.Move(x, y)
+	compact.Advance(time.Second)
+	if compact.Cursor() == ui.CursorPointer {
+		t.Error("today label still has the cursor of a button")
+	}
+	compact.ClickAt(x, y)
+	if compact.Focused("今日") {
+		t.Error("today label still takes focus on click")
+	}
+	if got := compact.Texts(); !slices.Equal(got, []string{"今日", "1234", "tokens"}) {
+		t.Fatalf("compact view must show only the total after hover and click: %v", got)
+	}
+	compact.RightClickAt(x, y)
+	if items := compact.Menu(); !slices.Contains(items, "卡片视图") {
+		t.Fatalf("card view is missing from the context menu: %v", items)
+	}
+}
+
+func TestCompactCounterFitsAtHighDPI(t *testing.T) {
+	for _, count := range []uint64{0, 2_161_342_373, 99_999_999_999_999_999, ^uint64(0)} {
+		app := &counterWindow{snapshot: countSnapshot("2026-11-05", count), settings: defaultSettings()}
+		width, height := app.windowSize()
+		view := ui.NewTester(app.render, width, height)
+		view.SetScale(1.5)
+		for _, label := range []string{"今日", app.value(), "tokens"} {
+			rect, ok := view.Find(label)
+			if !ok || rect.X < 11 || rect.X+rect.W > float32(width)-11 || rect.Y < 0 || rect.Y+rect.H > float32(height) {
+				t.Errorf("count %d: %q does not fit inside the compact window: %+v", count, label, rect)
+			}
+		}
+	}
+}
+
+func TestRepositoryMenuOpensSource(t *testing.T) {
+	for _, layout := range []string{"card", "compact"} {
+		t.Run(layout, func(t *testing.T) {
+			app := &counterWindow{
+				snapshot: countSnapshot("2026-11-05", 1234),
+				settings: defaultSettings(),
+				cardView: layout == "card",
+			}
+			width, height := app.windowSize()
+			view := ui.NewTester(app.render, width, height)
+			view.RightClickAt(float32(width)/2, float32(height)/2)
+			if err := view.ChooseMenuItem("打开仓库源码"); err != nil {
+				t.Fatal(err)
+			}
+			if got := view.OpenedURLs(); !slices.Equal(got, []string{"https://github.com/javatoai/codex-token-float"}) {
+				t.Fatalf("repository menu opened %v", got)
+			}
+		})
+	}
 }
 
 func TestDetailsFitAtHighDPI(t *testing.T) {
 	message := "部分用量缺少分类明细"
-	app := &counterWindow{settings: defaultSettings(), snapshot: usage.Snapshot{
+	app := &counterWindow{cardView: true, settings: defaultSettings(), snapshot: usage.Snapshot{
 		Status:         usage.PartialError,
 		Date:           "2026-11-05",
 		UpdatedAt:      "23:59:59",
@@ -53,8 +125,8 @@ func TestDetailsFitAtHighDPI(t *testing.T) {
 			CacheHitRatePercent:      new("96.45"),
 		},
 	}}
-	width, height := app.detailSize()
-	preview := ui.NewTester(app.renderDetails, width, height)
+	width, height := app.windowSize()
+	preview := ui.NewTester(app.render, width, height)
 	preview.SetScale(1.5)
 	preview.SetDark(true)
 	if got := preview.Image().Bounds().Dx(); got < width*3/2 || got > (width*3+1)/2 {
@@ -83,7 +155,7 @@ func TestDetailsFitAtHighDPI(t *testing.T) {
 
 	app.snapshot.Breakdown.CacheWriteInputTokens = new("0")
 	app.snapshot.Breakdown.CacheHitRatePercent = nil
-	preview.SetSize(app.detailSize())
+	preview.SetSize(app.windowSize())
 	if preview.HasText("其中写入缓存") || preview.HasText("$0.02") || !preview.HasText("缓存命中率 —") {
 		t.Fatalf("unexpected rows with zero cache writes and unknown rate: %v", preview.Texts())
 	}
@@ -94,113 +166,101 @@ func TestDetailsFitAtHighDPI(t *testing.T) {
 	}
 }
 
-func TestDetailViewsAnimateWhenTotalIsUnchanged(t *testing.T) {
-	for _, card := range []bool{false, true} {
-		name := "hover"
-		if card {
-			name = "card"
+func TestCardDetailsAnimateWhenTotalIsUnchanged(t *testing.T) {
+	snapshot := countSnapshot("2026-11-05", 20000)
+	snapshot.APICost = usage.APICost{USD: new("0.00")}
+	snapshot.APICostBreakdown.Input = usage.APICost{USD: new("0.99")}
+	snapshot.Breakdown = usage.Breakdown{
+		InputTokens: new("9900"), CachedInputTokens: new("8000"), UncachedInputTokens: new("1900"),
+		CacheWriteInputTokens: new("200"), OutputTokens: new("4100"),
+		ReasoningOutputTokens: new("2300"), NonReasoningOutputTokens: new("1800"),
+	}
+	app := &counterWindow{snapshot: snapshot, cardView: true, settings: defaultSettings()}
+	width, height := app.windowSize()
+	preview := ui.NewTester(app.render, width, height)
+	preview.SetScale(1.5)
+	if preview.HasText("今日 API 估算") || !preview.HasText("$0.00") {
+		t.Fatalf("expected the amount without a visible label: %v", preview.Texts())
+	}
+	input, ok := preview.Find("9900")
+	if !ok {
+		t.Fatal("initial input count is missing")
+	}
+	label, hasLabel := preview.Find("输入总量")
+	amount, hasAmount := preview.Find("$0.99")
+	if !hasLabel || !hasAmount || amount.X < label.X+label.W || amount.X+amount.W > input.X || amount.Y != input.Y {
+		t.Fatalf("cost must sit between the label and count: label %+v, cost %+v, count %+v", label, amount, input)
+	}
+
+	snapshot.Breakdown = usage.Breakdown{
+		InputTokens: new("10020"), CachedInputTokens: new("8080"), UncachedInputTokens: new("1940"),
+		CacheWriteInputTokens: new("360"), OutputTokens: new("4180"),
+		ReasoningOutputTokens: new("2340"), NonReasoningOutputTokens: new("1840"),
+		CacheHitRatePercent: new("80.64"),
+	}
+	snapshot.APICost = usage.APICost{USD: new("1.86")}
+	snapshot.APICostBreakdown.Input = usage.APICost{USD: new("1.25")}
+	app.setSnapshot(snapshot, preview.Now(), true)
+	preview.Frame()
+	if !preview.HasText("$1.86") || !preview.HasText("$1.25") {
+		t.Fatalf("cost should update with the snapshot: %v", preview.Texts())
+	}
+	if !preview.FramePending() {
+		t.Fatal("a detail-only update must request animation frames")
+	}
+
+	duration := app.detailAnimations[detailInput].duration
+	carry := duration * 9 / 10
+	preview.Advance(carry)
+	preview.Frame()
+	for _, value := range []string{"1,0008", "8072", "1936", "344", "4172", "2336", "1836", "2,0000", "缓存命中率 80.64%"} {
+		if !preview.HasText(value) {
+			t.Errorf("missing animated text %q", value)
 		}
-		t.Run(name, func(t *testing.T) {
-			snapshot := countSnapshot("2026-11-05", 20000)
-			snapshot.APICost = usage.APICost{USD: new("0.00")}
-			snapshot.APICostBreakdown.Input = usage.APICost{USD: new("0.99")}
-			snapshot.Breakdown = usage.Breakdown{
-				InputTokens: new("9900"), CachedInputTokens: new("8000"), UncachedInputTokens: new("1900"),
-				CacheWriteInputTokens: new("200"), OutputTokens: new("4100"),
-				ReasoningOutputTokens: new("2300"), NonReasoningOutputTokens: new("1800"),
-			}
-			app := &counterWindow{snapshot: snapshot, cardView: card, settings: defaultSettings()}
-			view := app.renderDetails
-			if card {
-				view = app.render
-			}
-			width, height := app.detailSize()
-			preview := ui.NewTester(view, width, height)
-			preview.SetScale(1.5)
-			if preview.HasText("今日 API 估算") || !preview.HasText("$0.00") {
-				t.Fatalf("expected the amount without a visible label: %v", preview.Texts())
-			}
-			input, ok := preview.Find("9900")
-			if !ok {
-				t.Fatal("initial input count is missing")
-			}
-			label, hasLabel := preview.Find("输入总量")
-			amount, hasAmount := preview.Find("$0.99")
-			if !hasLabel || !hasAmount || amount.X < label.X+label.W || amount.X+amount.W > input.X || amount.Y != input.Y {
-				t.Fatalf("cost must sit between the label and count: label %+v, cost %+v, count %+v", label, amount, input)
-			}
+	}
+	carried, ok := preview.Find("1,0008")
+	if delta := carried.X + carried.W - input.X - input.W; !ok || delta < -0.5 || delta > 0.5 {
+		t.Errorf("input count moved its right edge on carry: before %+v, during %+v", input, carried)
+	}
 
-			snapshot.Breakdown = usage.Breakdown{
-				InputTokens: new("10020"), CachedInputTokens: new("8080"), UncachedInputTokens: new("1940"),
-				CacheWriteInputTokens: new("360"), OutputTokens: new("4180"),
-				ReasoningOutputTokens: new("2340"), NonReasoningOutputTokens: new("1840"),
-				CacheHitRatePercent: new("80.64"),
-			}
-			snapshot.APICost = usage.APICost{USD: new("1.86")}
-			snapshot.APICostBreakdown.Input = usage.APICost{USD: new("1.25")}
-			app.setSnapshot(snapshot, preview.Now(), true)
-			preview.Frame()
-			if !preview.HasText("$1.86") || !preview.HasText("$1.25") {
-				t.Fatalf("cost should update with the snapshot: %v", preview.Texts())
-			}
-			if !preview.FramePending() {
-				t.Fatal("a detail-only update must request animation frames")
-			}
+	preview.Advance(duration - carry)
+	preview.Frame()
+	for _, value := range []string{"1,0020", "8080", "1940", "360", "4180", "2340", "1840"} {
+		if !preview.HasText(value) {
+			t.Errorf("missing final count %q", value)
+		}
+	}
+	if preview.FramePending() {
+		t.Error("settled counts should stop requesting frames")
+	}
 
-			duration := app.detailAnimations[detailInput].duration
-			carry := duration * 9 / 10
-			preview.Advance(carry)
-			preview.Frame()
-			for _, value := range []string{"1,0008", "8072", "1936", "344", "4172", "2336", "1836", "2,0000", "缓存命中率 80.64%"} {
-				if !preview.HasText(value) {
-					t.Errorf("missing animated text %q", value)
-				}
-			}
-			carried, ok := preview.Find("1,0008")
-			if delta := carried.X + carried.W - input.X - input.W; !ok || delta < -0.5 || delta > 0.5 {
-				t.Errorf("input count moved its right edge on carry: before %+v, during %+v", input, carried)
-			}
+	snapshot.Breakdown.InputTokens = new("10200")
+	app.setSnapshot(snapshot, preview.Now(), true)
+	preview.Frame()
+	preview.SetPreferences(ui.Preferences{ReduceMotion: true})
+	if !preview.HasText("1,0200") || preview.FramePending() {
+		t.Error("reduced motion must settle the count and stop requesting frames")
+	}
 
-			preview.Advance(duration - carry)
-			preview.Frame()
-			for _, value := range []string{"1,0020", "8080", "1940", "360", "4180", "2340", "1840"} {
-				if !preview.HasText(value) {
-					t.Errorf("missing final count %q", value)
-				}
-			}
-			if preview.FramePending() {
-				t.Error("settled counts should stop requesting frames")
-			}
-
-			snapshot.Breakdown.InputTokens = new("10200")
-			app.setSnapshot(snapshot, preview.Now(), true)
-			preview.Frame()
-			preview.SetPreferences(ui.Preferences{ReduceMotion: true})
-			if !preview.HasText("1,0200") || preview.FramePending() {
-				t.Error("reduced motion must settle the count and stop requesting frames")
-			}
-
-			app.settings.ShowUSD = false
-			preview.SetSize(app.detailSize())
-			for _, label := range preview.Texts() {
-				if strings.HasPrefix(label, "$") {
-					t.Errorf("hidden cost is still visible: %q", label)
-				}
-			}
-			if !preview.HasText("输入总量") || !preview.HasText("1,0200") || !preview.HasText("输出总量") {
-				t.Fatalf("Token breakdown is missing in the two-column view: %v", preview.Texts())
-			}
-			app.settings.ShowUSD = true
-			preview.SetSize(app.detailSize())
-			if !preview.HasText("$1.86") || !preview.HasText("$1.25") {
-				t.Fatalf("the current amounts should reappear when enabled: %v", preview.Texts())
-			}
-		})
+	app.settings.ShowUSD = false
+	preview.SetSize(app.windowSize())
+	for _, label := range preview.Texts() {
+		if strings.HasPrefix(label, "$") {
+			t.Errorf("hidden cost is still visible: %q", label)
+		}
+	}
+	if !preview.HasText("输入总量") || !preview.HasText("1,0200") || !preview.HasText("输出总量") {
+		t.Fatalf("Token breakdown is missing in the two-column view: %v", preview.Texts())
+	}
+	app.settings.ShowUSD = true
+	preview.SetSize(app.windowSize())
+	if !preview.HasText("$1.86") || !preview.HasText("$1.25") {
+		t.Fatalf("the current amounts should reappear when enabled: %v", preview.Texts())
 	}
 }
 
 func TestTokenViewsRollTogetherOverTheAdaptiveDuration(t *testing.T) {
-	for _, layout := range []string{"card", "compact", "flyout"} {
+	for _, layout := range []string{"card", "compact"} {
 		t.Run(layout, func(t *testing.T) {
 			const day = "2026-11-05"
 			before := countSnapshot(day, 10_000)
@@ -213,12 +273,7 @@ func TestTokenViewsRollTogetherOverTheAdaptiveDuration(t *testing.T) {
 			}
 			app.settings.RefreshSeconds = 5
 			width, height := app.windowSize()
-			view := app.render
-			if layout == "flyout" {
-				width, height = app.detailSize()
-				view = app.renderDetails
-			}
-			preview := ui.NewTester(view, width, height)
+			preview := ui.NewTester(app.render, width, height)
 			app.setSnapshot(after, preview.Now(), true)
 			preview.Frame()
 			sampleAt := 112 * softwareFrameInterval
