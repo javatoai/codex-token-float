@@ -20,7 +20,7 @@ func TestModelPrices(t *testing.T) {
 		CachedInput: new(uint64(2_000_000)), Output: new(uint64(1_000_000)),
 	}
 	for model, want := range map[string]string{
-		"gpt-6.1-sol": "12.20", "gpt-6.2-sol": "12.20", "gpt-6.2-astra": "48.80",
+		"gpt-6.1-sol": "12.20", "gpt-6.2-sol": "12.20", "gpt-6.2-astra": "48.80", "gpt-6.3-astra": "48.80",
 		"gpt-6.1-terra": "6.10", "gpt-6-astra": "62.00", "gpt-6-sol": "12.40",
 		"gpt-6-luna": "0.62", "gpt-5.6-sol": "24.80", "gpt-5.6-terra": "14.40", "gpt-5.6-luna": "1.44",
 	} {

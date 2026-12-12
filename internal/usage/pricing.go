@@ -20,6 +20,7 @@ var modelPrices = []ModelPrice{
 	{"gpt-6.1-sol", "GPT-6.1 Sol", 200, 10, 1000, false},
 	{"gpt-6.2-sol", "GPT-6.2 Sol", 200, 10, 1000, false},
 	{"gpt-6.2-astra", "GPT-6.2 Astra", 800, 40, 4000, false},
+	{"gpt-6.3-astra", "GPT-6.3 Astra", 800, 40, 4000, false},
 	{"gpt-6.1-terra", "GPT-6.1 Terra", 100, 5, 500, false},
 	{"gpt-6-astra", "GPT-6 Astra", 1000, 100, 5000, false},
 	{"gpt-6-sol", "GPT-6 Sol", 200, 20, 1000, false},
