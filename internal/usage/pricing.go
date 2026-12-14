@@ -47,6 +47,15 @@ func ModelPrices() []ModelPrice {
 type APICost struct {
 	USD        *string `json:"usd"`
 	Incomplete bool    `json:"incomplete"`
+	amount     costAmount
+}
+
+// CNY converts the unrounded dollar estimate using yuan per US dollar.
+func (c APICost) CNY(yuanPerDollar *big.Rat) *string {
+	if !c.amount.known || yuanPerDollar == nil || yuanPerDollar.Sign() <= 0 {
+		return nil
+	}
+	return new(c.amount.decimal(yuanPerDollar))
 }
 
 // APICostBreakdown gives the estimates for the token usage categories.
@@ -173,12 +182,22 @@ func (c costAmount) bigUnits(scratch *big.Int) *big.Int {
 
 func (c costAmount) estimate(incomplete bool) APICost {
 	result := APICost{Incomplete: c.incomplete || incomplete}
-	if c.known {
-		var units big.Int
-		amount := new(big.Rat).SetFrac(c.bigUnits(&units), big.NewInt(100_000_000))
-		result.USD = new(amount.FloatString(2))
-	} else if !result.Incomplete {
-		result.USD = new("0.00")
+	if c.known || !result.Incomplete {
+		c.known = true
+		result.amount = c
+		result.USD = new(c.decimal(nil))
 	}
 	return result
+}
+
+func (c costAmount) decimal(exchangeRate *big.Rat) string {
+	if c.units == 0 && c.large == nil {
+		return "0.00"
+	}
+	var units big.Int
+	amount := new(big.Rat).SetFrac(c.bigUnits(&units), big.NewInt(100_000_000))
+	if exchangeRate != nil {
+		amount.Mul(amount, exchangeRate)
+	}
+	return amount.FloatString(2)
 }

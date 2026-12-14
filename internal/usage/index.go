@@ -1,7 +1,7 @@
 package usage
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +14,11 @@ import (
 )
 
 var beijing = time.FixedZone("UTC+8", 8*60*60)
+
+func beijingDay(at time.Time) time.Time {
+	year, month, day := at.In(beijing).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, beijing)
+}
 
 type Status string
 
@@ -36,6 +41,7 @@ type Snapshot struct {
 	Breakdown        Breakdown        `json:"breakdown"`
 	APICost          APICost          `json:"apiCost"`
 	APICostBreakdown APICostBreakdown `json:"apiCostBreakdown"`
+	Models           []ModelUsage     `json:"-"`
 }
 
 func SessionsDir() string {
@@ -47,10 +53,11 @@ func SessionsDir() string {
 }
 
 type Index struct {
-	root  string
-	files map[string]session
-	date  string
-	daily tally
+	root   string
+	files  map[string]session
+	date   string
+	daily  tally
+	models map[string]*tally
 }
 
 func NewIndex(root string) *Index {
@@ -60,15 +67,16 @@ func NewIndex(root string) *Index {
 // Scan updates the index and returns a snapshot. A single goroutine owns the index.
 func (i *Index) Scan(now time.Time, rebuild bool) Snapshot {
 	now = now.In(beijing)
-	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, beijing)
+	start := beijingDay(now)
 	date := start.Format(time.DateOnly)
 	files := make(map[string]session, len(i.files))
-	reader := bufio.NewReaderSize(nil, logBufferSize)
-	active, activeErrors := i.scanRoot(i.root, files, start, rebuild, reader)
+	scanner := newRolloutScanner()
+	defer scanner.close()
+	active, activeErrors := i.scanRoot(i.root, files, start, rebuild, scanner)
 	archiveRoot := filepath.Join(filepath.Dir(i.root), "archived_sessions")
-	archived, archiveErrors := i.scanRoot(archiveRoot, files, start, rebuild, reader)
+	archived, archiveErrors := i.scanRoot(archiveRoot, files, start, rebuild, scanner)
 	if i.date != date || filesChanged(i.files, files) {
-		i.daily = indexDay(files, start)
+		i.daily, i.models = indexDay(files, start)
 		i.date = date
 	}
 	i.files = files
@@ -105,10 +113,11 @@ func (i *Index) Scan(now time.Time, rebuild bool) Snapshot {
 	}
 	snapshot.Breakdown = daily.breakdown()
 	snapshot.APICost, snapshot.APICostBreakdown = daily.cost.estimate(daily.incomplete)
+	snapshot.Models = summarizeModels(i.models, daily.incomplete)
 	return snapshot
 }
 
-func (i *Index) scanRoot(root string, files map[string]session, start time.Time, rebuild bool, reader *bufio.Reader) (bool, int) {
+func (i *Index) scanRoot(root string, files map[string]session, start time.Time, rebuild bool, scanner *rolloutScanner) (bool, int) {
 	var available bool
 	var failed int
 	var unreadableDirs []string
@@ -125,19 +134,24 @@ func (i *Index) scanRoot(root string, files map[string]session, start time.Time,
 			return nil
 		}
 		available = true
-		if !entry.Type().IsRegular() || filepath.Ext(relative) != ".jsonl" {
+		base, supported := rolloutBase(path)
+		if !entry.Type().IsRegular() || !supported {
 			return nil
 		}
-		previous, known := i.files[path]
+		// WalkDir visits the plain form before its .zst peer in the same directory.
+		if _, seen := files[base]; path != base && seen {
+			return nil
+		}
+		previous, known := i.files[base]
 		info, err := entry.Info()
-		if err == nil {
-			if !known && !rebuild {
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			if info != nil && !known && !rebuild {
 				previous = i.findMovedFile(info)
 			}
 			var updated session
-			updated, err = updateSession(path, info, previous, start, rebuild, reader)
+			updated, err = updateSession(path, info, previous, start, rebuild, scanner)
 			if err == nil {
-				files[path] = updated
+				files[base] = updated
 				return nil
 			}
 		}
@@ -146,7 +160,7 @@ func (i *Index) scanRoot(root string, files map[string]session, start time.Time,
 		}
 		failed++
 		previous.retry = true
-		files[path] = previous
+		files[base] = previous
 		return nil
 	})
 	// Keep the last known contributions under a directory we could not inspect.
@@ -188,16 +202,16 @@ func sameFileVersion(previous, current fs.FileInfo) bool {
 		current.ModTime().Equal(previous.ModTime()) && os.SameFile(previous, current)
 }
 
-func updateSession(path string, info fs.FileInfo, previous session, start time.Time, rebuild bool, reader *bufio.Reader) (session, error) {
+func updateSession(path string, info fs.FileInfo, previous session, start time.Time, rebuild bool, scanner *rolloutScanner) (session, error) {
 	if rebuild || previous.retry || previous.cursor.start.After(start) {
 		previous = session{}
 	}
 	// On Windows, a directory entry can report the old size while a writer
 	// keeps the file open. Verify the version using the open file there.
-	if runtime.GOOS != "windows" && sameFileVersion(previous.info, info) {
+	if info != nil && (runtime.GOOS != "windows" || strings.HasSuffix(path, compressedSuffix)) && sameFileVersion(previous.info, info) {
 		return previous.forDay(start), nil
 	}
-	return scanFile(path, previous, start, reader)
+	return scanFile(context.Background(), path, previous, start, scanner)
 }
 
 func FormatTokens(digits string) string {

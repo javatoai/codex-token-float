@@ -2,7 +2,10 @@ package desktop
 
 import (
 	"math"
+	"math/big"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/javatoai/codex-token-float/internal/usage"
@@ -28,25 +31,24 @@ type renderedCounts struct {
 }
 
 func (app *counterWindow) countsForView(c *ui.Context) renderedCounts {
-	reduced := c.Preferences().ReduceMotion
-	if reduced {
+	animate := app.settings.AnimateCounts && !c.Preferences().ReduceMotion
+	if !animate {
 		app.resetAnimations()
 	}
-	animate := !reduced && (app.window == nil || app.window.IsVisible())
+	animate = animate && (app.window == nil || app.window.IsVisible())
 	now := c.Now()
 	moving := false
 	display := func(animation countAnimation, exact string) string {
 		if animate {
-			if value, active := animation.valueAt(now); active {
-				moving = true
-				return usage.FormatTokens(strconv.FormatUint(value, 10))
-			}
+			text, active := animation.textAt(now, exact)
+			moving = moving || active
+			return text
 		}
 		return exact
 	}
 
 	counts := renderedCounts{total: display(app.animation, app.value())}
-	if app.cardView {
+	if app.cardView && !app.settings.GroupByModel {
 		for i, value := range detailValues(app.snapshot.Breakdown) {
 			if value == nil {
 				counts.details[i] = "—"
@@ -56,13 +58,17 @@ func (app *counterWindow) countsForView(c *ui.Context) renderedCounts {
 		}
 	}
 	if moving {
-		if app.frameInterval > 0 {
-			c.After(app.frameInterval)
-		} else {
-			c.AnimationFrame()
-		}
+		app.requestCountFrame(c)
 	}
 	return counts
+}
+
+func (app *counterWindow) requestCountFrame(c *ui.Context) {
+	if app.frameInterval > 0 {
+		c.After(app.frameInterval)
+	} else {
+		c.AnimationFrame()
+	}
 }
 
 func (app *counterWindow) render(c *ui.Context) {
@@ -80,7 +86,8 @@ func (app *counterWindow) render(c *ui.Context) {
 	}
 	c.Root().Background(background)
 	labelColor, valueColor := ui.Hex("#40596D"), ui.Hex("#102437")
-	if theme.Dark {
+	textColor := app.settings.CompactTextColor
+	if textColor == compactTextLight || (textColor == compactTextSystem && theme.Dark) {
 		labelColor, valueColor = ui.Hex("#b4c9db"), ui.Hex("#f5fbff")
 	}
 	const labelSize, labelWeight, valueWeight, digitFeatures = 13, 600, 740, "tnum"
@@ -99,11 +106,26 @@ func (app *counterWindow) render(c *ui.Context) {
 	}
 	// Centering the line boxes leaves the smaller glyphs visibly high.
 	labelOffset := (fontSize - labelSize) * 0.3
-	ui.Row(c).Fill().Center().Padding(0, sidePadding).Gap(gap).DragWindow().ContextMenu(viewMenu).Children(func() {
-		ui.Text(c, "今日").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
-		ui.Text(c, counts.total).Width(valueWidth).TextAlign(ui.End).
-			FontSize(fontSize).FontWeight(valueWeight).FontFeatures(digitFeatures).TextColor(valueColor)
-		ui.Text(c, "tokens").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
+	ui.Column(c).Fill().Center().Padding(0, sidePadding).Gap(3).DragWindow().ContextMenu(viewMenu).Children(func() {
+		ui.Row(c).AlignSelf(ui.Stretch).Center().Gap(gap).Children(func() {
+			ui.Text(c, "今日").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
+			ui.Text(c, counts.total).Width(valueWidth).TextAlign(ui.End).
+				FontSize(fontSize).FontWeight(valueWeight).FontFeatures(digitFeatures).TextColor(valueColor)
+			ui.Text(c, "tokens").FontSize(labelSize).FontWeight(labelWeight).TextColor(labelColor).Translate(0, labelOffset)
+		})
+		if app.settings.ShowTokenRate {
+			label, moving := app.tokenRate.labelAt(c.Now())
+			const rateWidth = compactWidth - 2*sidePadding
+			rateSize := float32(12)
+			if measured, _ := c.MeasureText(0, ui.Span{Text: label, Size: rateSize, Features: digitFeatures}); measured > rateWidth {
+				rateSize *= rateWidth / measured
+			}
+			ui.Text(c, label).Width(rateWidth).TextAlign(ui.Center).FontSize(rateSize).
+				FontFeatures(digitFeatures).TextColor(labelColor)
+			if moving {
+				app.requestCountFrame(c)
+			}
+		}
 	})
 }
 
@@ -114,11 +136,17 @@ func (app *counterWindow) viewMenu(c *ui.Context, m *ui.Menu) {
 	if m.Item("弹框视图").Checked(!app.cardView).Chosen() {
 		app.setCardView(false)
 	}
-	if m.Item("显示美元金额").Checked(app.settings.ShowUSD).Chosen() {
-		app.changeSettings(func(settings *desktopSettings) { settings.ShowUSD = !settings.ShowUSD })
+	if m.Item("显示金额").Checked(app.settings.ShowAmount).Chosen() {
+		app.changeSettings(func(settings *desktopSettings) { settings.ShowAmount = !settings.ShowAmount })
 	}
 	if m.Item(modelPriceTitle).Chosen() {
 		app.showModelPrices()
+	}
+	if m.Item(historyTitle).Chosen() {
+		app.showHistory()
+	}
+	if m.Item(settingsTitle).Chosen() {
+		app.showSettings()
 	}
 	m.Separator()
 	for _, seconds := range refreshChoices {
@@ -139,7 +167,7 @@ func (app *counterWindow) viewMenu(c *ui.Context, m *ui.Menu) {
 
 func (app *counterWindow) detailsCard(c *ui.Context, counts renderedCounts) ui.Element {
 	snapshot := app.snapshot
-	showUSD := app.settings.ShowUSD
+	amounts := app.settings.amounts()
 	theme := c.Theme()
 	c.Root().Background(theme.Surface)
 	return ui.Column(c).Fill().Padding(14, detailSidePadding).Gap(8).FontSize(13).Children(func() {
@@ -160,36 +188,19 @@ func (app *counterWindow) detailsCard(c *ui.Context, counts renderedCounts) ui.E
 			})
 			ui.Row(c).Justify(ui.SpaceBetween).Gap(detailHeaderGap).Children(func() {
 				ui.Text(c, counts.total).FontSize(24).FontWeight(700).FontFeatures("tnum")
-				if showUSD {
-					ui.Text(c, apiCostValue(snapshot.APICost)).FontWeight(600).FontFeatures("tnum")
+				if amounts.visible {
+					ui.Text(c, amounts.value(snapshot.APICost)).FontWeight(600).FontFeatures("tnum")
 				}
 			})
 		})
 		ui.Box(c).Height(1).Background(theme.Border)
-		costs := detailCosts(snapshot.APICostBreakdown)
-		tracks := []ui.Track{ui.Fr(1), ui.FitContent()}
-		if showUSD {
-			tracks = append(tracks, ui.FitContent())
+		if app.settings.GroupByModel {
+			if app.modelTableFor(amounts).render(c, app.modelAnimations) {
+				app.requestCountFrame(c)
+			}
+		} else {
+			detailRows(c, breakdown, counts.details, snapshot.APICostBreakdown, amounts)
 		}
-		ui.Grid(c).ColumnTracks(tracks...).GapX(detailColumnGap).GapY(4).Children(func() {
-			line := func(index int, label string, indent float32) {
-				cost := ""
-				if showUSD {
-					cost = apiCostValue(costs[index])
-				}
-				detailLine(c, label, cost, counts.details[index], indent)
-			}
-			line(detailInput, "输入总量", 0)
-			line(detailCached, "命中缓存", 12)
-			line(detailUncached, "未命中输入", 12)
-			if hasCacheWrites(breakdown) {
-				line(detailCacheWrite, "其中写入缓存", 24)
-			}
-			ui.Box(c).Height(0).ColumnSpan(-1)
-			line(detailOutput, "输出总量", 0)
-			line(detailReasoning, "其中推理", 12)
-			line(detailNonReasoning, "非推理输出", 12)
-		})
 		if snapshot.Message != nil {
 			ui.Box(c).Height(1).Background(theme.Border)
 			ui.Text(c, *snapshot.Message).FontSize(12).Wrap()
@@ -197,11 +208,54 @@ func (app *counterWindow) detailsCard(c *ui.Context, counts renderedCounts) ui.E
 	})
 }
 
-func apiCostValue(cost usage.APICost) string {
-	if cost.USD == nil {
-		return "$—"
+func detailRows(c *ui.Context, breakdown usage.Breakdown, counts [detailCount]string, costs usage.APICostBreakdown, amounts amountDisplay) {
+	values := detailCosts(costs)
+	tracks := []ui.Track{ui.Fr(1), ui.FitContent()}
+	if amounts.visible {
+		tracks = append(tracks, ui.FitContent())
 	}
-	amount := "$" + *cost.USD
+	ui.Grid(c).ColumnTracks(tracks...).GapX(detailColumnGap).GapY(4).Children(func() {
+		line := func(index int, label string, indent float32) {
+			detailLine(c, label, amounts.value(values[index]), counts[index], indent)
+		}
+		line(detailInput, "输入总量", 0)
+		line(detailCached, "命中缓存", 12)
+		line(detailUncached, "未命中输入", 12)
+		if hasCacheWrites(breakdown) {
+			line(detailCacheWrite, "其中写入缓存", 24)
+		}
+		ui.Box(c).Height(0).ColumnSpan(-1)
+		line(detailOutput, "输出总量", 0)
+		line(detailReasoning, "其中推理", 12)
+		line(detailNonReasoning, "非推理输出", 12)
+	})
+}
+
+type amountDisplay struct {
+	visible bool
+	rate    *big.Rat
+}
+
+func (s desktopSettings) amounts() amountDisplay {
+	format := amountDisplay{visible: s.ShowAmount}
+	if s.ShowAmount && s.ConvertCNY && s.ShowCNY {
+		format.rate = parseExchangeRate(s.CNYPerUSD)
+	}
+	return format
+}
+
+func (a amountDisplay) value(cost usage.APICost) string {
+	if !a.visible {
+		return ""
+	}
+	symbol, digits := "$", cost.USD
+	if a.rate != nil {
+		symbol, digits = "¥", cost.CNY(a.rate)
+	}
+	if digits == nil {
+		return symbol + "—"
+	}
+	amount := symbol + *digits
 	if cost.Incomplete {
 		amount += "（部分）"
 	}
@@ -236,52 +290,62 @@ func hasCacheWrites(breakdown usage.Breakdown) bool {
 	return breakdown.CacheWriteInputTokens != nil && *breakdown.CacheWriteInputTokens != "0"
 }
 
-func detailWidth(snapshot usage.Snapshot, showUSD bool) int {
+func detailBodyWidth(breakdown usage.Breakdown, pricing usage.APICostBreakdown, amounts amountDisplay) int {
 	// Reserve room for unusually large values without widening the usual card.
-	const labelWidth, headerNumeralWidth = 108, 16
+	const labelWidth = 108
 	tokensWidth, costWidth := detailNumeralWidth, 0
-	costs := detailCosts(snapshot.APICostBreakdown)
-	for index, value := range detailValues(snapshot.Breakdown) {
-		if index == detailCacheWrite && !hasCacheWrites(snapshot.Breakdown) {
+	costs := detailCosts(pricing)
+	for index, value := range detailValues(breakdown) {
+		if index == detailCacheWrite && !hasCacheWrites(breakdown) {
 			continue
 		}
 		if value != nil {
 			tokensWidth = max(tokensWidth, detailNumeralWidth*len(usage.FormatTokens(*value)))
 		}
-		if showUSD {
-			costWidth = max(costWidth, apiCostWidth(costs[index]))
+		if amounts.visible {
+			costWidth = max(costWidth, apiCostWidth(amounts.value(costs[index])))
 		}
 	}
 	bodyWidth := labelWidth + detailColumnGap + tokensWidth
-	headerWidth := headerNumeralWidth * len(snapshot.FormattedTotal)
-	if showUSD {
+	if amounts.visible {
 		bodyWidth += detailColumnGap + costWidth
-		headerWidth += detailHeaderGap + apiCostWidth(snapshot.APICost)
 	}
-	return max(detailsWidth, 2*detailSidePadding+max(bodyWidth, headerWidth))
+	return bodyWidth
 }
 
-func apiCostWidth(cost usage.APICost) int {
-	if cost.USD == nil {
-		return 22
-	}
-	width := detailNumeralWidth * (1 + len(*cost.USD))
-	if cost.Incomplete {
+func apiCostWidth(amount string) int {
+	value, partial := strings.CutSuffix(amount, "（部分）")
+	width := detailNumeralWidth * utf8.RuneCountInString(value)
+	if partial {
 		width += 52
 	}
 	return width
 }
 
-func detailHeight(snapshot usage.Snapshot) int {
+func (app *counterWindow) cardSize() (int, int) {
+	snapshot := app.snapshot
 	if snapshot.Status == "" {
-		return 52
+		return detailsWidth, 52
 	}
+	const headerNumeralWidth = 16
+	amounts := app.settings.amounts()
+	headerWidth := headerNumeralWidth * len(snapshot.FormattedTotal)
+	if amounts.visible {
+		headerWidth += detailHeaderGap + apiCostWidth(amounts.value(snapshot.APICost))
+	}
+	var bodyWidth int
 	height := 234
-	if hasCacheWrites(snapshot.Breakdown) {
-		height += 22
+	if app.settings.GroupByModel {
+		table := app.modelTableFor(amounts)
+		bodyWidth, height = table.width, 94+table.height
+	} else {
+		bodyWidth = detailBodyWidth(snapshot.Breakdown, snapshot.APICostBreakdown, amounts)
+		if hasCacheWrites(snapshot.Breakdown) {
+			height += 22
+		}
 	}
 	if snapshot.Message != nil {
 		height += 32
 	}
-	return height
+	return max(detailsWidth, 2*detailSidePadding+max(bodyWidth, headerWidth)), height
 }

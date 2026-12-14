@@ -3,6 +3,7 @@ package usage
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -136,8 +137,8 @@ func (s session) forDay(start time.Time) session {
 	return s
 }
 
-func scanFile(path string, previous session, start time.Time, reader *bufio.Reader) (session, error) {
-	file, err := os.Open(path)
+func scanFile(ctx context.Context, path string, previous session, start time.Time, scanner *rolloutScanner) (session, error) {
+	file, err := openRollout(path)
 	if err != nil {
 		return session{}, err
 	}
@@ -152,9 +153,12 @@ func scanFile(path string, previous session, start time.Time, reader *bufio.Read
 	if sameFileVersion(previous.info, info) {
 		return previous.forDay(start), nil
 	}
+	if strings.HasSuffix(file.Name(), compressedSuffix) {
+		return scanner.compressed(ctx, file, info, start)
+	}
 	size := info.Size()
 	var cursor checkpoint
-	if previous.info != nil && size > previous.info.Size() && os.SameFile(previous.info, info) {
+	if previous.info != nil && previous.tail != nil && size > previous.info.Size() && os.SameFile(previous.info, info) {
 		// A truncate-and-rewrite can grow past the last observed size.
 		oldTail, err := readTail(file, previous.info.Size())
 		if err != nil {
@@ -169,23 +173,27 @@ func scanFile(path string, previous session, start time.Time, reader *bufio.Read
 	if err != nil {
 		return session{}, err
 	}
-	cursor, summary, err := readRecords(reader, file, size, cursor)
+	cursor, summary, err := readRecords(ctx, scanner.lines, file, size, cursor)
 	if err != nil {
 		return session{}, err
 	}
 	return session{info: info, tail: tail, cursor: cursor, summary: summary}, nil
 }
 
-func readRecords(reader *bufio.Reader, file io.ReaderAt, size int64, cursor checkpoint) (checkpoint, *fileSummary, error) {
+func readRecords(ctx context.Context, reader *bufio.Reader, file io.ReaderAt, size int64, cursor checkpoint) (checkpoint, *fileSummary, error) {
 	reader.Reset(io.NewSectionReader(file, cursor.offset, size-cursor.offset))
+	return readRecordStream(ctx, reader, file, size, cursor)
+}
+
+func readRecordStream(ctx context.Context, reader *bufio.Reader, file io.ReaderAt, size int64, cursor checkpoint) (checkpoint, *fileSummary, error) {
 	cursor.pending = nil
 	// Leave the previous totals intact if the file changes during this read.
 	cursor.legacy.days = maps.Clone(cursor.legacy.days)
 	var entry logEntry
 	for {
-		line, length, err := readLogLine(reader, file, cursor.offset)
+		line, length, err := readLogLine(ctx, reader, file, cursor.offset)
 		if err == io.EOF {
-			if cursor.offset+length != size {
+			if size >= 0 && cursor.offset+length != size {
 				return checkpoint{}, nil, io.ErrUnexpectedEOF
 			}
 			// Show a valid final line immediately, but keep its start as the
@@ -207,7 +215,10 @@ func readRecords(reader *bufio.Reader, file io.ReaderAt, size int64, cursor chec
 
 // readLogLine returns a borrowed slice for short lines. It skips long lines
 // without a usage marker and rereads just the candidates for JSON decoding.
-func readLogLine(reader *bufio.Reader, file io.ReaderAt, offset int64) ([]byte, int64, error) {
+func readLogLine(ctx context.Context, reader *bufio.Reader, file io.ReaderAt, offset int64) ([]byte, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	fragment, err := reader.ReadSlice('\n')
 	length := int64(len(fragment))
 	if err != bufio.ErrBufferFull {
@@ -216,6 +227,9 @@ func readLogLine(reader *bufio.Reader, file io.ReaderAt, offset int64) ([]byte, 
 
 	relevant := hasRecordMarker(fragment, true)
 	for err == bufio.ErrBufferFull {
+		if err := ctx.Err(); err != nil {
+			return nil, length, err
+		}
 		// Keep enough bytes to find a quoted marker split between fragments.
 		var boundary [2 * markerOverlap]byte
 		if !relevant {

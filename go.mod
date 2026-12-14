@@ -4,7 +4,10 @@ go 1.27.1
 
 tool github.com/egoist/mygo/cmd/mygo
 
-require github.com/egoist/mygo v0.5.5
+require (
+	github.com/egoist/mygo v0.5.5
+	github.com/klauspost/compress v1.18.6
+)
 
 require (
 	github.com/ebitengine/purego v0.11.1 // indirect

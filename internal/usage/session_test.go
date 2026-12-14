@@ -28,12 +28,12 @@ func TestReadRecordsResumesFromCheckpoint(t *testing.T) {
 	initial := `{"timestamp":"2026-11-05T00:01:00+08:00","type":"token_usage_record","payload":{"response_id":"first","usage":{"total_tokens":10}}}` + "\n"
 	appended := initial + strings.Replace(initial, "first", "second", 1)
 	reader := bufio.NewReaderSize(nil, logBufferSize)
-	cursor, _, err := readRecords(reader, strings.NewReader(initial), int64(len(initial)), checkpoint{})
+	cursor, _, err := readRecords(t.Context(), reader, strings.NewReader(initial), int64(len(initial)), checkpoint{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	file := offsetReader{ReaderAt: strings.NewReader(appended), start: cursor.offset, t: t}
-	_, summary, err := readRecords(reader, file, int64(len(appended)), cursor)
+	_, summary, err := readRecords(t.Context(), reader, file, int64(len(appended)), cursor)
 	if err != nil || len(summary.responses) != 2 {
 		t.Fatalf("expected both responses after appending, got %v, %v", summary, err)
 	}
@@ -43,11 +43,11 @@ func TestReadLogLineSkipsOversizedUnrelatedRecords(t *testing.T) {
 	ignored := `{"type":"compacted","summary":"` + strings.Repeat("x", 3*logBufferSize) + `"}` + "\n"
 	file := strings.NewReader(ignored + "next\n")
 	reader := bufio.NewReaderSize(file, logBufferSize)
-	line, length, err := readLogLine(reader, file, 0)
+	line, length, err := readLogLine(t.Context(), reader, file, 0)
 	if err != nil || length != int64(len(ignored)) || line != nil {
 		t.Fatalf("expected the unrelated line to be skipped, got %d bytes back, consumed %d: %v", len(line), length, err)
 	}
-	line, _, err = readLogLine(reader, file, length)
+	line, _, err = readLogLine(t.Context(), reader, file, length)
 	if err != nil || string(line) != "next\n" {
 		t.Fatalf("expected the next complete line, got %q: %v", line, err)
 	}
@@ -60,7 +60,7 @@ func TestReadRecordsFindsUsageMarkerSplitAcrossBuffers(t *testing.T) {
 		`record","timestamp":"2026-11-05T00:01:00+08:00","payload":{"response_id":"long","usage":{"total_tokens":10}}}`
 	initial := ignored + longRecord
 	reader := bufio.NewReaderSize(nil, logBufferSize)
-	cursor, summary, err := readRecords(reader, strings.NewReader(initial), int64(len(initial)), checkpoint{})
+	cursor, summary, err := readRecords(t.Context(), reader, strings.NewReader(initial), int64(len(initial)), checkpoint{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestReadRecordsFindsUsageMarkerSplitAcrossBuffers(t *testing.T) {
 
 	appended := initial + "\n" + `{"timestamp":"2026-11-05T00:02:00+08:00","type":"token_usage_record","payload":{"response_id":"next","usage":{"total_tokens":20}}}` + "\n"
 	file := offsetReader{ReaderAt: strings.NewReader(appended), start: cursor.offset, t: t}
-	cursor, summary, err = readRecords(reader, file, int64(len(appended)), cursor)
+	cursor, summary, err = readRecords(t.Context(), reader, file, int64(len(appended)), cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestCheckpointCompactsPastResponsesAcrossMidnight(t *testing.T) {
 		`{"timestamp":"2026-11-05T00:01:00+08:00","type":"token_usage_record","payload":{"response_id":"today","usage":{"total_tokens":20}}}` + "\n"
 	start := time.Date(2026, time.November, 4, 0, 0, 0, 0, beijing)
 	reader := bufio.NewReaderSize(nil, logBufferSize)
-	cursor, summary, err := readRecords(reader, strings.NewReader(log), int64(len(log)), checkpoint{start: start})
+	cursor, summary, err := readRecords(t.Context(), reader, strings.NewReader(log), int64(len(log)), checkpoint{start: start})
 	if err != nil || len(summary.responses) != 2 {
 		t.Fatalf("expected both responses before rollover: %v, %v", summary, err)
 	}
@@ -128,8 +128,9 @@ func TestUnchangedFileReusesSummary(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reader := bufio.NewReaderSize(nil, logBufferSize)
-	file, err := scanFile(path, session{}, time.Time{}, reader)
+	scanner := newRolloutScanner()
+	defer scanner.close()
+	file, err := scanFile(t.Context(), path, session{}, time.Time{}, scanner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ func TestUnchangedFileReusesSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reused, err := updateSession(path, info, file, time.Time{}, false, reader)
+	reused, err := updateSession(path, info, file, time.Time{}, false, scanner)
 	if err != nil || reused.summary != file.summary {
 		t.Fatalf("unchanged metadata must reuse the previous summary: %v", err)
 	}

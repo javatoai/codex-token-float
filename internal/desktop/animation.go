@@ -42,6 +42,11 @@ type countAnimation struct {
 	catchUpDuration time.Duration
 }
 
+type modelCountAnimation struct {
+	total   countAnimation
+	details [detailCount]countAnimation
+}
+
 type countPace struct {
 	lastGrowth time.Time
 	averageGap time.Duration
@@ -82,11 +87,21 @@ func (a countAnimation) valueAt(now time.Time) (value uint64, moving bool) {
 	return interpolateCount(a.catchUpTo, a.to, elapsed-a.catchUpDuration, a.duration-a.catchUpDuration), true
 }
 
+func (a countAnimation) textAt(now time.Time, exact string) (string, bool) {
+	if value, moving := a.valueAt(now); moving {
+		return usage.FormatTokens(strconv.FormatUint(value, 10)), true
+	}
+	return exact, false
+}
+
 func interpolateCount(from, to uint64, elapsed, duration time.Duration) uint64 {
 	// Use a wide product to interpolate exactly over the full uint64 range.
-	high, low := bits.Mul64(to-from, uint64(elapsed))
-	increase, _ := bits.Div64(high, low, uint64(duration))
-	return from + increase
+	high, low := bits.Mul64(max(from, to)-min(from, to), uint64(elapsed))
+	change, _ := bits.Div64(high, low, uint64(duration))
+	if to < from {
+		return from - change
+	}
+	return from + change
 }
 
 func newCountAnimation(from, to uint64, now time.Time, duration time.Duration) countAnimation {
@@ -112,7 +127,17 @@ func (a countAnimation) retarget(previous, next *string, now time.Time, duration
 	}
 	old, oldErr := strconv.ParseUint(*previous, 10, 64)
 	target, targetErr := strconv.ParseUint(*next, 10, 64)
-	if oldErr != nil || targetErr != nil || target <= old {
+	if oldErr != nil || targetErr != nil {
+		return countAnimation{}
+	}
+	return a.retargetCount(old, target, now, duration)
+}
+
+func (a countAnimation) retargetCount(old, target uint64, now time.Time, duration time.Duration) countAnimation {
+	if target == old {
+		return a
+	}
+	if target < old {
 		return countAnimation{}
 	}
 	from, moving := a.valueAt(now)
@@ -153,6 +178,8 @@ func (a countAnimation) retime(now time.Time, duration time.Duration) countAnima
 func (app *counterWindow) resetAnimations() {
 	app.animation = countAnimation{}
 	app.detailAnimations = [detailCount]countAnimation{}
+	app.modelAnimations = nil
+	app.tokenRate.animation = countAnimation{}
 	app.countPace = countPace{}
 }
 
@@ -162,10 +189,25 @@ func (app *counterWindow) retimeAnimations(now time.Time, refreshInterval time.D
 	for i, animation := range app.detailAnimations {
 		app.detailAnimations[i] = animation.retime(now, duration)
 	}
+	for _, model := range app.modelAnimations {
+		model.total = model.total.retime(now, duration)
+		for i, animation := range model.details {
+			model.details[i] = animation.retime(now, duration)
+		}
+	}
+	app.tokenRate.retime(now, refreshInterval)
 }
 
 func (app *counterWindow) setSnapshot(next usage.Snapshot, now time.Time, animate bool) {
 	previous := app.snapshot
+	if app.settings.ShowTokenRate {
+		var rateDuration time.Duration
+		if animate {
+			rateDuration = app.settings.interval()
+		}
+		app.tokenRate.observe(next, now, rateDuration)
+	}
+	app.modelTable = nil
 	app.snapshot = next
 	if !animate || previous.Date != next.Date || !hasTotal(previous) || !hasTotal(next) {
 		app.resetAnimations()
@@ -182,9 +224,46 @@ func (app *counterWindow) setSnapshot(next usage.Snapshot, now time.Time, animat
 		app.countPace.recordGrowth(now)
 	}
 	duration := app.countPace.duration(app.settings.interval())
-	app.animation = app.animation.retarget(&previous.TotalTokens, &next.TotalTokens, now, duration)
+	app.animation = app.animation.retargetCount(oldTotal, newTotal, now, duration)
 	oldDetails := detailValues(previous.Breakdown)
 	for i, value := range detailValues(next.Breakdown) {
 		app.detailAnimations[i] = app.detailAnimations[i].retarget(oldDetails[i], value, now, duration)
 	}
+	if app.settings.GroupByModel {
+		app.retargetModelCounts(previous.Models, next.Models, now, duration)
+	}
+}
+
+func (app *counterWindow) retargetModelCounts(previous, next []usage.ModelUsage, now time.Time, duration time.Duration) {
+	previousByID := make(map[string]*usage.ModelUsage, len(previous))
+	for i := range previous {
+		previousByID[previous[i].ID] = &previous[i]
+	}
+	var active map[string]*modelCountAnimation
+	for i := range next {
+		model := &next[i]
+		old := previousByID[model.ID]
+		if old == nil {
+			continue
+		}
+		var animation modelCountAnimation
+		if existing := app.modelAnimations[model.ID]; existing != nil {
+			animation = *existing
+		}
+		animation.total = animation.total.retargetCount(old.TotalTokens, model.TotalTokens, now, duration)
+		_, moving := animation.total.valueAt(now)
+		oldDetails := detailValues(old.Breakdown)
+		for detail, value := range detailValues(model.Breakdown) {
+			animation.details[detail] = animation.details[detail].retarget(oldDetails[detail], value, now, duration)
+			_, detailMoving := animation.details[detail].valueAt(now)
+			moving = moving || detailMoving
+		}
+		if moving {
+			if active == nil {
+				active = make(map[string]*modelCountAnimation)
+			}
+			active[model.ID] = new(animation)
+		}
+	}
+	app.modelAnimations = active
 }

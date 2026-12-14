@@ -2,6 +2,7 @@ package usage_test
 
 import (
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,6 +37,19 @@ func TestAPICostAcrossModelsAndArchivedCopies(t *testing.T) {
 	snapshot := index.Scan(testTime(t, today), false)
 	assertUsage(t, snapshot, "1860000", 2, usage.OK)
 	assertAPICost(t, snapshot, "8.34", false)
+	if len(snapshot.Models) != 2 {
+		t.Fatalf("deduplicated models = %+v", snapshot.Models)
+	}
+	astra, sol := snapshot.Models[0], snapshot.Models[1]
+	if astra.ID != "gpt-6.2-astra" || astra.TotalTokens != 760_000 || sol.ID != "gpt-6.2-sol" || sol.TotalTokens != 1_100_000 {
+		t.Fatalf("model totals = %+v", snapshot.Models)
+	}
+	if astra.Breakdown.CachedInputTokens == nil || *astra.Breakdown.CachedInputTokens != "200000" ||
+		sol.Breakdown.ReasoningOutputTokens == nil || *sol.Breakdown.ReasoningOutputTokens != "90000" {
+		t.Fatalf("model breakdowns = %+v", snapshot.Models)
+	}
+	assertCost(t, astra.APICost, "6.48", false)
+	assertCost(t, sol.APICost, "1.86", false)
 	details := snapshot.APICostBreakdown
 	for _, row := range []struct {
 		name string
@@ -52,6 +66,41 @@ func TestAPICostAcrossModelsAndArchivedCopies(t *testing.T) {
 	next := index.Scan(testTime(t, today).Add(24*time.Hour), false)
 	assertAPICost(t, next, "0.00", false)
 	assertCost(t, next.APICostBreakdown.Input, "0.00", false)
+	if len(next.Models) != 0 {
+		t.Fatalf("previous day's models carried over: %+v", next.Models)
+	}
+}
+
+func TestUnidentifiedUsageAndCurrencyRounding(t *testing.T) {
+	const today = "2026-11-04T16:00:00Z"
+	now := testTime(t, today)
+	root := t.TempDir()
+	writeLog(t, filepath.Join(root, "models.jsonl"),
+		metadata("thread")+modelContext("known", "gpt-6.2-sol")+
+			responseOnTurn(today, "thread", "known", "small", `"total_tokens":498,"input_tokens":0,"cached_input_tokens":0,"output_tokens":498,"reasoning_output_tokens":98`)+
+			responseOnTurn(today, "thread", "unidentified", "unknown", costFixture))
+	writeLog(t, filepath.Join(root, "legacy.jsonl"),
+		metadata("legacy")+cumulative(today, 0)+cumulative(today, 100))
+	snapshot := usage.NewIndex(root).Scan(now, false)
+	if snapshot.TotalTokens != "1100598" || len(snapshot.Models) != 2 {
+		t.Fatalf("expected both models and the legacy delta: %+v", snapshot)
+	}
+	known, unknown := snapshot.Models[0], snapshot.Models[1]
+	if known.TotalTokens != 498 || unknown.ID != "" || unknown.Name != "未知模型" || unknown.TotalTokens != 1_100_100 {
+		t.Fatalf("model totals = %+v", snapshot.Models)
+	}
+	assertCost(t, snapshot.APICost, "0.00", true)
+	assertCost(t, known.APICost, "0.00", false)
+	assertCost(t, unknown.APICost, "", true)
+	rate := big.NewRat(15, 2)
+	for name, cost := range map[string]usage.APICost{"total": snapshot.APICost, "model": known.APICost, "output": known.APICostBreakdown.Output} {
+		if cny := cost.CNY(rate); cny == nil || *cny != "0.04" {
+			t.Errorf("%s: expected the unrounded USD amount to convert to ¥0.04, got %v", name, cny)
+		}
+	}
+	if unknown.APICost.CNY(rate) != nil {
+		t.Fatal("unpriced usage gained a CNY amount")
+	}
 }
 
 func TestAPICostUsesKnownSubtotal(t *testing.T) {

@@ -1,6 +1,10 @@
 package desktop
 
 import (
+	"fmt"
+	"image/color"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +16,8 @@ import (
 
 func TestCompactBackgroundMatchesCard(t *testing.T) {
 	app := &counterWindow{snapshot: countSnapshot("2026-11-05", 1234), settings: defaultSettings()}
-	compact := ui.NewTester(app.render, compactWidth, compactHeight)
+	compactViewWidth, compactViewHeight := app.windowSize()
+	compact := ui.NewTester(app.render, compactViewWidth, compactViewHeight)
 	cardApp := &counterWindow{snapshot: app.snapshot, settings: app.settings, cardView: true}
 	width, height := cardApp.windowSize()
 	card := ui.NewTester(cardApp.render, width, height)
@@ -36,7 +41,12 @@ func TestCompactBackgroundMatchesCard(t *testing.T) {
 
 func TestCompactCounterInteraction(t *testing.T) {
 	app := &counterWindow{snapshot: countSnapshot("2026-11-05", 1234), settings: defaultSettings()}
-	compact := ui.NewTester(app.render, compactWidth, compactHeight)
+	app.settings.ShowTokenRate = false
+	width, height := app.windowSize()
+	if width != compactWidth || height != compactHeight {
+		t.Fatalf("single-line compact dimensions = %dx%d", width, height)
+	}
+	compact := ui.NewTester(app.render, width, height)
 	label, ok := compact.Find("今日")
 	if !ok {
 		t.Fatal("today label is missing")
@@ -55,8 +65,8 @@ func TestCompactCounterInteraction(t *testing.T) {
 		t.Fatalf("compact view must show only the total after hover and click: %v", got)
 	}
 	compact.RightClickAt(x, y)
-	if items := compact.Menu(); !slices.Contains(items, "卡片视图") {
-		t.Fatalf("card view is missing from the context menu: %v", items)
+	if items := compact.Menu(); !slices.Contains(items, "卡片视图") || !slices.Contains(items, settingsTitle) {
+		t.Fatalf("compact context menu is missing card view or settings: %v", items)
 	}
 }
 
@@ -64,14 +74,106 @@ func TestCompactCounterFitsAtHighDPI(t *testing.T) {
 	for _, count := range []uint64{0, 2_161_342_373, 99_999_999_999_999_999, ^uint64(0)} {
 		app := &counterWindow{snapshot: countSnapshot("2026-11-05", count), settings: defaultSettings()}
 		width, height := app.windowSize()
+		if width != compactWidth || height != compactHeightWithRate {
+			t.Fatalf("two-line compact dimensions = %dx%d", width, height)
+		}
 		view := ui.NewTester(app.render, width, height)
 		view.SetScale(1.5)
-		for _, label := range []string{"今日", app.value(), "tokens"} {
+		for _, label := range []string{"今日", app.value(), "tokens", "输出 — Token/s"} {
 			rect, ok := view.Find(label)
 			if !ok || rect.X < 11 || rect.X+rect.W > float32(width)-11 || rect.Y < 0 || rect.Y+rect.H > float32(height) {
 				t.Errorf("count %d: %q does not fit inside the compact window: %+v", count, label, rect)
 			}
 		}
+		total, _ := view.Find(app.value())
+		rate, _ := view.Find("输出 — Token/s")
+		if rate.Y < total.Y+total.H || rate.X+(rate.W/2) != float32(width)/2 {
+			t.Errorf("count %d: output rate should be centered below the total: total %+v, rate %+v", count, total, rate)
+		}
+		view.RightClickAt(rate.X+rate.W/2, rate.Y+rate.H/2)
+		if items := view.Menu(); !slices.Contains(items, settingsTitle) {
+			t.Errorf("count %d: the rate row should open the compact context menu: %v", count, items)
+		}
+	}
+}
+
+func TestCompactTextColorFollowsPreferenceAtHighDPI(t *testing.T) {
+	darkCount, darkLabel := color.RGBA{0x10, 0x24, 0x37, 0xff}, color.RGBA{0x40, 0x59, 0x6d, 0xff}
+	lightCount, lightLabel := color.RGBA{0xf5, 0xfb, 0xff, 0xff}, color.RGBA{0xb4, 0xc9, 0xdb, 0xff}
+	for _, test := range []struct {
+		name         string
+		setting      int
+		systemDark   bool
+		count, label color.RGBA
+	}{
+		{"follow light system", compactTextSystem, false, darkCount, darkLabel},
+		{"follow dark system", compactTextSystem, true, lightCount, lightLabel},
+		{"force light text", compactTextLight, false, lightCount, lightLabel},
+		{"force dark text", compactTextDark, true, darkCount, darkLabel},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			app := &counterWindow{snapshot: countSnapshot("2026-12-14", 12345), settings: defaultSettings(), transparentBackground: true}
+			app.settings.CompactTextColor = test.setting
+			width, height := app.windowSize()
+			preview := ui.NewTester(app.render, width, height)
+			const scale = 1.5
+			preview.SetScale(scale)
+			preview.SetDark(test.systemDark)
+			image := preview.Image()
+			for _, text := range []struct {
+				label string
+				ink   color.RGBA
+			}{
+				{app.value(), test.count},
+				{"输出 — Token/s", test.label},
+			} {
+				rect, ok := preview.Find(text.label)
+				if !ok {
+					t.Fatalf("text %q is missing", text.label)
+				}
+				matched := false
+				for y := int(rect.Y * scale); y < int((rect.Y+rect.H)*scale) && !matched; y++ {
+					for x := int(rect.X * scale); x < int((rect.X+rect.W)*scale); x++ {
+						if image.RGBAAt(x, y) == text.ink {
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched {
+					t.Errorf("%q did not render with the selected color %v", text.label, text.ink)
+				}
+			}
+			if image.RGBAAt(0, 0).A != 0 {
+				t.Error("the text color preference filled the transparent surface")
+			}
+		})
+	}
+}
+
+func TestCompactRateRollsWhenTotalStopsChanging(t *testing.T) {
+	snapshot := outputRateSample("2026-12-14", 3000, 2000)
+	app := &counterWindow{snapshot: snapshot, settings: defaultSettings(), frameInterval: 50 * time.Millisecond}
+	width, height := app.windowSize()
+	preview := ui.NewTester(app.render, width, height)
+	now := preview.Now()
+	app.tokenRate.observe(outputRateSample(snapshot.Date, 2000, 1000), now.Add(-11*time.Second), 0)
+	app.tokenRate.observe(snapshot, now.Add(-10*time.Second), 0)
+	app.tokenRate.observe(snapshot, now.Add(-time.Second), 0)
+
+	app.setSnapshot(snapshot, now, true)
+	preview.Frame()
+	if !preview.HasText("输出 100 Token/s") {
+		t.Fatalf("an expiring rate sample should begin at the previous rate: %v", preview.Texts())
+	}
+	preview.Advance(time.Second)
+	if !preview.HasText("输出 50 Token/s") {
+		t.Fatalf("rate should animate downward while the total is unchanged: %v", preview.Texts())
+	}
+	preview.Advance(time.Second)
+	preview.Frame()
+	if !preview.HasText("输出 0 Token/s") || preview.FramePending() {
+		t.Fatalf("rate should reach zero and stop drawing frames: %v", preview.Texts())
 	}
 }
 
@@ -93,6 +195,134 @@ func TestRepositoryMenuOpensSource(t *testing.T) {
 				t.Fatalf("repository menu opened %v", got)
 			}
 		})
+	}
+}
+
+func TestCardModelTableAtHighDPI(t *testing.T) {
+	root := t.TempDir()
+	const log = `{"type":"turn_context","payload":{"turn_id":"astra","model":"gpt-6.3-astra"}}
+{"timestamp":"2026-12-12T02:00:00Z","type":"token_usage_record","payload":{"turn_id":"astra","response_id":"priced","usage":{"total_tokens":1500,"input_tokens":1000,"cached_input_tokens":700,"cache_write_input_tokens":200,"output_tokens":500,"reasoning_output_tokens":416}}}
+{"timestamp":"2026-12-12T02:00:00Z","type":"token_usage_record","payload":{"response_id":"unknown","usage":{"total_tokens":509,"input_tokens":493,"output_tokens":16}}}
+`
+	if err := os.WriteFile(filepath.Join(root, "models.jsonl"), []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := usage.NewIndex(root).Scan(time.Date(2026, 12, 12, 2, 1, 0, 0, time.UTC), false)
+	app := &counterWindow{cardView: true, snapshot: snapshot, settings: defaultSettings()}
+	app.settings.GroupByModel = true
+	app.settings.ConvertCNY = true
+	app.settings.ShowCNY = true
+	app.settings.CNYPerUSD = "7.25"
+	width, height := app.windowSize()
+	preview := ui.NewTester(app.render, width, height)
+	preview.SetScale(1.5)
+	if !preview.HasText("2009") || preview.HasText("卡片统计方式") || preview.HasText("按模型") {
+		t.Fatalf("expected today's total and table without a mode selector: %v", preview.Texts())
+	}
+	name, hasName := preview.Find("GPT-6.3 Astra")
+	unknown, hasUnknown := preview.Find("未知模型")
+	if !hasName || !hasUnknown || name.X != unknown.X || name.Y >= unknown.Y {
+		t.Fatalf("model names should be in the same first column: known %+v, unknown %+v", name, unknown)
+	}
+	rightmost := name.X + name.W
+	for _, field := range []struct{ heading, value string }{
+		{"总 Token", "1500"}, {"输入总量", "1000"}, {"命中缓存", "700"},
+		{"未命中输入", "300"}, {"写入缓存", "200"}, {"输出总量", "500"},
+		{"推理输出", "416"}, {"非推理输出", "84"},
+	} {
+		heading, hasHeading := preview.Find(field.heading)
+		value, hasValue := preview.Find(field.value)
+		if !hasHeading || !hasValue || heading.Y >= name.Y || value.X < rightmost ||
+			value.X+value.W > float32(width) || value.Y+value.H > unknown.Y {
+			t.Errorf("%s should head a separate numeric column: heading %+v, value %+v", field.heading, heading, value)
+		}
+		rightmost = value.X + value.W
+	}
+	amount, hasAmount := preview.Find("¥0.16")
+	tokens, hasTokens := preview.Find("1500")
+	if !hasAmount || !hasTokens || amount.X+amount.W != tokens.X+tokens.W || amount.Y < tokens.Y+tokens.H {
+		t.Fatalf("amount should be aligned below its count: amount %+v, tokens %+v", amount, tokens)
+	}
+
+	app.settings.ShowAmount = false
+	app.modelTable = nil
+	preview.SetSize(app.windowSize())
+	if preview.HasText("¥") || !preview.HasText("416") {
+		t.Fatalf("hiding amounts should preserve the usage cells: %v", preview.Texts())
+	}
+}
+
+func TestCardModelTableScrollsWithNarrowWorkArea(t *testing.T) {
+	snapshot := countSnapshot("2026-12-14", 18)
+	for i := range 18 {
+		snapshot.Models = append(snapshot.Models, usage.ModelUsage{
+			ID: fmt.Sprint(i), Name: fmt.Sprintf("Test model %02d", i+1), FormattedTotal: "1",
+		})
+	}
+	app := &counterWindow{cardView: true, snapshot: snapshot, settings: defaultSettings()}
+	app.settings.GroupByModel = true
+	app.settings.ShowAmount = false
+	const width, height = 440, 318
+	preview := ui.NewTester(app.render, width, height)
+	preview.SetScale(1.5)
+	preview.Scroll(220, 175, 0, 900)
+	last, ok := preview.Find("Test model 18")
+	if !ok || last.Y < 100 || last.Y+last.H > height {
+		t.Fatalf("last model row should scroll into view: %+v (%t)", last, ok)
+	}
+	preview.Scroll(220, 175, 900, 0)
+	header, ok := preview.Find("非推理输出")
+	if !ok || header.X < 0 || header.X+header.W > width || header.Y+header.H >= last.Y {
+		t.Fatalf("last column and its header should scroll into view: %+v (%t)", header, ok)
+	}
+}
+
+func TestCardModelCountsRollWhenTheOverallTotalIsUnchanged(t *testing.T) {
+	before := countSnapshot("2026-12-14", 30_000)
+	before.Models = []usage.ModelUsage{
+		{
+			ID: "astra", Name: "GPT-6.3 Astra", TotalTokens: 10_000, FormattedTotal: "1,0000",
+			Breakdown: usage.Breakdown{
+				InputTokens: new("8000"), CachedInputTokens: new("6500"), UncachedInputTokens: new("1500"),
+				CacheWriteInputTokens: new("200"), OutputTokens: new("2000"), ReasoningOutputTokens: new("1100"),
+				NonReasoningOutputTokens: new("900"),
+			},
+		},
+		{ID: "sol", Name: "GPT-6.2 Sol", TotalTokens: 20_000, FormattedTotal: "2,0000"},
+	}
+	after := countSnapshot(before.Date, 30_000)
+	after.Models = []usage.ModelUsage{
+		{ID: "sol", Name: "GPT-6.2 Sol", TotalTokens: 14_000, FormattedTotal: "1,4000"},
+		{
+			ID: "astra", Name: "GPT-6.3 Astra", TotalTokens: 16_000, FormattedTotal: "1,6000",
+			APICost: usage.APICost{USD: new("3.16")},
+			Breakdown: usage.Breakdown{
+				InputTokens: new("12000"), CachedInputTokens: new("9000"), UncachedInputTokens: new("3000"),
+				CacheWriteInputTokens: new("600"), OutputTokens: new("4000"), ReasoningOutputTokens: new("2100"),
+				NonReasoningOutputTokens: new("1900"),
+			},
+		},
+	}
+	app := &counterWindow{cardView: true, snapshot: before, settings: defaultSettings(), frameInterval: 50 * time.Millisecond}
+	app.settings.GroupByModel = true
+	width, height := app.windowSize()
+	preview := ui.NewTester(app.render, width, height)
+	preview.SetScale(1.5)
+	app.setSnapshot(after, preview.Now(), true)
+	preview.SetSize(app.windowSize())
+	if !preview.HasText("1,0000") || !preview.HasText("$3.16") {
+		t.Fatalf("model animation should begin at its previous count with the latest cost: %v", preview.Texts())
+	}
+	preview.Advance(3 * time.Second)
+	for _, value := range []string{"3,0000", "1,4000", "1,3000", "1,0000", "7750", "2250", "400", "3000", "1600", "1400"} {
+		if _, ok := preview.Find(value); !ok {
+			t.Errorf("model table missing midpoint number %q: %v", value, preview.Texts())
+		}
+	}
+	preview.Advance(3 * time.Second)
+	preview.Frame()
+	if !preview.HasText("1,6000") || !preview.HasText("1,2000") || preview.FramePending() {
+		t.Fatalf("model table should settle at the latest counts: %v", preview.Texts())
 	}
 }
 
@@ -129,6 +359,9 @@ func TestDetailsFitAtHighDPI(t *testing.T) {
 	preview := ui.NewTester(app.render, width, height)
 	preview.SetScale(1.5)
 	preview.SetDark(true)
+	if preview.HasText("卡片统计方式") || preview.HasText("按模型") || preview.HasText("合计") {
+		t.Fatalf("merged card should show the usage directly: %v", preview.Texts())
+	}
 	if got := preview.Image().Bounds().Dx(); got < width*3/2 || got > (width*3+1)/2 {
 		t.Fatalf("render width at 150%% scaling = %d", got)
 	}
@@ -242,7 +475,7 @@ func TestCardDetailsAnimateWhenTotalIsUnchanged(t *testing.T) {
 		t.Error("reduced motion must settle the count and stop requesting frames")
 	}
 
-	app.settings.ShowUSD = false
+	app.settings.ShowAmount = false
 	preview.SetSize(app.windowSize())
 	for _, label := range preview.Texts() {
 		if strings.HasPrefix(label, "$") {
@@ -252,7 +485,7 @@ func TestCardDetailsAnimateWhenTotalIsUnchanged(t *testing.T) {
 	if !preview.HasText("输入总量") || !preview.HasText("1,0200") || !preview.HasText("输出总量") {
 		t.Fatalf("Token breakdown is missing in the two-column view: %v", preview.Texts())
 	}
-	app.settings.ShowUSD = true
+	app.settings.ShowAmount = true
 	preview.SetSize(app.windowSize())
 	if !preview.HasText("$1.86") || !preview.HasText("$1.25") {
 		t.Fatalf("the current amounts should reappear when enabled: %v", preview.Texts())

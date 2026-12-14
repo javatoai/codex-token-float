@@ -135,6 +135,13 @@ type fileSummary struct {
 	legacy        map[string]tally
 }
 
+func (s *fileSummary) key(path string) string {
+	if s.threadID != "" {
+		return s.threadID
+	}
+	return path
+}
+
 type sessionResponse struct {
 	record *logRecord
 	model  string
@@ -181,7 +188,7 @@ func belongsToThread(threadID, responseThreadID string) bool {
 	return threadID == "" || responseThreadID == "" || threadID == responseThreadID
 }
 
-func indexDay(files map[string]session, start time.Time) tally {
+func indexDay(files map[string]session, start time.Time) (tally, map[string]*tally) {
 	day := start.Format(time.DateOnly)
 	end := start.AddDate(0, 0, 1)
 	var daily tally
@@ -194,10 +201,7 @@ func indexDay(files map[string]session, start time.Time) tally {
 		if summary == nil {
 			continue
 		}
-		key := summary.threadID
-		if key == "" {
-			key = path
-		}
+		key := summary.key(path)
 		if summary.structured {
 			structured[key] = true
 			for _, response := range summary.responses {
@@ -243,8 +247,14 @@ func indexDay(files map[string]session, start time.Time) tally {
 			}
 		}
 	}
+	models := make(map[string]*tally)
 	for _, response := range responses {
-		daily.addUsage(response.record.usage, response.model)
+		model := models[response.model]
+		if model == nil {
+			model = &tally{}
+			models[response.model] = model
+		}
+		model.addUsage(response.record.usage, response.model)
 	}
 	for key, file := range legacy {
 		if structured[key] {
@@ -256,9 +266,19 @@ func indexDay(files map[string]session, start time.Time) tally {
 			daily.incomplete = true
 			continue
 		}
-		daily.add(usage)
+		if exists {
+			unknown := models[""]
+			if unknown == nil {
+				unknown = &tally{}
+				models[""] = unknown
+			}
+			unknown.add(usage)
+		}
 	}
-	return daily
+	for _, model := range models {
+		daily.add(*model)
+	}
+	return daily, models
 }
 
 func newerLog(file, prior session) bool {

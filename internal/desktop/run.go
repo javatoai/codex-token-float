@@ -19,6 +19,7 @@ const (
 	appName               = "Codex Token Float"
 	compactWidth          = 256
 	compactHeight         = 46
+	compactHeightWithRate = 64
 	compactOpacity        = 0.86
 	detailsWidth          = 344
 	softwareFrameInterval = time.Second / 30
@@ -27,13 +28,18 @@ const (
 type counterWindow struct {
 	window                *mygo.Window
 	priceWindow           *mygo.Window
+	settingsWindow        *mygo.Window
+	history               historyState
 	refresh               chan<- struct{}
 	intervalChanges       chan time.Duration
 	settingsPath          string
 	settings              desktopSettings
 	snapshot              usage.Snapshot
+	modelTable            *modelUsageTable
+	tokenRate             tokenRate
 	animation             countAnimation
 	detailAnimations      [detailCount]countAnimation
+	modelAnimations       map[string]*modelCountAnimation
 	countPace             countPace
 	frameInterval         time.Duration
 	cardView              bool
@@ -79,6 +85,7 @@ func Run(root string) error {
 		app := &counterWindow{
 			refresh: refresh, intervalChanges: intervalChanges, cardView: true,
 			settingsPath: settingsPath, settings: settings, frameInterval: frameInterval,
+			history: historyState{root: root},
 		}
 		app.createWindow()
 		_ = app.window.SetIcon(assets.Icon)
@@ -106,6 +113,7 @@ func Run(root string) error {
 		})
 		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 			cancel()
+			app.history.cancelScan()
 			stopThemeUpdates()
 			tray.Destroy()
 		})
@@ -115,13 +123,14 @@ func Run(root string) error {
 			app.window.Show()
 		}
 		go monitor(ctx, root, settings.interval(), intervalChanges, refresh, func(snapshot usage.Snapshot) {
+			sampledAt := time.Now()
 			app.window.Update(func() {
 				if app.quitting {
 					return
 				}
 				oldWidth, oldHeight := app.windowSize()
-				animate := app.window.IsVisible() && !mygo.Theme.Preferences().ReduceMotion
-				app.setSnapshot(snapshot, time.Now(), animate)
+				animate := app.settings.AnimateCounts && app.window.IsVisible() && !mygo.Theme.Preferences().ReduceMotion
+				app.setSnapshot(snapshot, sampledAt, animate)
 				app.window.SetTitle("北京时间今日 " + app.value() + " tokens")
 				app.resizeWindowIfNeeded(oldWidth, oldHeight)
 			})
@@ -136,7 +145,10 @@ func Run(root string) error {
 
 func (app *counterWindow) windowSize() (int, int) {
 	if app.cardView {
-		return detailWidth(app.snapshot, app.settings.ShowUSD), detailHeight(app.snapshot)
+		return app.cardSize()
+	}
+	if app.settings.ShowTokenRate {
+		return compactWidth, compactHeightWithRate
 	}
 	return compactWidth, compactHeight
 }
@@ -179,11 +191,14 @@ func (app *counterWindow) updateWindowTransparency() {
 func (app *counterWindow) resizeWindow(width, height int) {
 	b := app.window.Bounds()
 	work := mygo.Screen.DisplayMatching(b).WorkArea
-	b.Width, b.Height = width, height
 	if work.Width > 0 && work.Height > 0 {
+		if app.cardView && app.settings.GroupByModel {
+			width, height = min(width, work.Width), min(height, work.Height)
+		}
 		b.X = max(work.X, min(b.X, work.X+work.Width-width))
 		b.Y = max(work.Y, min(b.Y, work.Y+work.Height-height))
 	}
+	b.Width, b.Height = width, height
 	app.window.SetBounds(b)
 }
 
@@ -193,6 +208,7 @@ func (app *counterWindow) setCardView(card bool) {
 			return
 		}
 		app.cardView = card
+		app.modelTable = nil
 		app.resizeWindow(app.windowSize())
 		app.updateWindowTransparency()
 	})
@@ -225,32 +241,46 @@ func (app *counterWindow) changeSettings(change func(*desktopSettings)) {
 		if app.quitting {
 			return
 		}
-		previous := app.settings
-		next := previous
+		next := app.settings
 		change(&next)
-		if next == previous {
-			return
-		}
-		if err := saveSettings(app.settingsPath, next); err != nil {
+		if err := app.applySettings(next); err != nil {
 			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
 				Type: mygo.MessageWarning, Title: appName, Message: "无法保存设置", Detail: err.Error(),
 			})
-			return
 		}
-		oldWidth, oldHeight := app.windowSize()
-		app.settings = next
-		if next.RefreshSeconds != previous.RefreshSeconds {
-			interval := next.interval()
-			app.retimeAnimations(time.Now(), interval)
-			// A newer choice supersedes an interval queued during a scan.
-			select {
-			case <-app.intervalChanges:
-			default:
-			}
-			app.intervalChanges <- interval
-		}
-		app.resizeWindowIfNeeded(oldWidth, oldHeight)
 	})
+}
+
+func (app *counterWindow) applySettings(next desktopSettings) error {
+	previous := app.settings
+	if next == previous {
+		return nil
+	}
+	if err := saveSettings(app.settingsPath, next); err != nil {
+		return err
+	}
+	oldWidth, oldHeight := app.windowSize()
+	app.settings = next
+	app.modelTable = nil
+	if !next.AnimateCounts || next.GroupByModel != previous.GroupByModel {
+		app.resetAnimations()
+	}
+	if !next.ShowTokenRate {
+		app.tokenRate = tokenRate{}
+	}
+	if next.RefreshSeconds != previous.RefreshSeconds {
+		interval := next.interval()
+		app.retimeAnimations(time.Now(), interval)
+		// A newer choice supersedes an interval queued during a scan.
+		select {
+		case <-app.intervalChanges:
+		default:
+		}
+		app.intervalChanges <- interval
+	}
+	app.resizeWindowIfNeeded(oldWidth, oldHeight)
+	app.window.Invalidate()
+	return nil
 }
 
 func (app *counterWindow) createTray() (*mygo.Tray, error) {
@@ -258,6 +288,8 @@ func (app *counterWindow) createTray() (*mygo.Tray, error) {
 		{Label: "显示悬浮框", Click: func(*mygo.MenuItem, *mygo.Window) { app.show() }},
 		{Label: "隐藏悬浮框", Click: func(*mygo.MenuItem, *mygo.Window) { app.hide() }},
 		{Label: "立即刷新", Click: func(*mygo.MenuItem, *mygo.Window) { app.requestRefresh() }},
+		{Label: historyTitle, Click: func(*mygo.MenuItem, *mygo.Window) { app.showHistory() }},
+		{Label: settingsTitle, Click: func(*mygo.MenuItem, *mygo.Window) { app.showSettings() }},
 		mygo.Separator(),
 		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
